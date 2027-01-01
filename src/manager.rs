@@ -7,6 +7,7 @@ use std::future::poll_fn;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use futures_core::Stream;
@@ -22,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::ipc::{
     DEFAULT_SOCKET_PATH, DeviceStatusDto, ManagerCommand, bind_unix_socket, run_ipc_server,
 };
-use crate::net::bpf::{BpfFrameIter, BpfLink};
+use crate::net::bpf::{BpfFrameIter, BpfLink, append_bpf_write_record};
 use crate::net::config::{LiveNetworkState, query_live_state};
 use crate::net::feth::{FethPair, format_mac, reclaim_orphaned_pair};
 use crate::net::sc_service::{register_or_reuse_feth_service, set_low_data_mode};
@@ -41,6 +42,9 @@ type MacReport = (DeviceId, Option<String>, oneshot::Sender<IdentityReply>);
 type WorkerExitEvent = (DeviceId, u64, bool, bool);
 
 const RX_INFLIGHT_TRANSFERS: usize = 16;
+const RX_BATCH_MAX_COMPLETIONS: usize = 4;
+const RX_BATCH_MAX_PACKETS: usize = 64;
+const RX_BATCH_MAX_BYTES: usize = 96 * 1024;
 const TX_INFLIGHT_TRANSFERS: usize = 8;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const LIVE_STATE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -1063,8 +1067,10 @@ async fn run_device_worker_inner(
         let mut bpf_buf = vec![0u8; async_bpf.get_ref().buffer_len()];
         let mut bpf_len: usize = 0;
         let mut bpf_offset: usize = 0;
-        let mut inflight: std::collections::VecDeque<(usize, u64)> =
+        // Each in-flight entry tracks `(eth_bytes, pkts, is_small_partial)`.
+        let mut inflight: std::collections::VecDeque<(usize, u64, bool)> =
             std::collections::VecDeque::with_capacity(TX_INFLIGHT_TRANSFERS);
+        let mut partial_inflight: usize = 0;
         let mut free_buffers: Vec<Vec<u8>> = Vec::with_capacity(TX_INFLIGHT_TRANSFERS);
 
         loop {
@@ -1130,8 +1136,14 @@ async fn run_device_worker_inner(
                     if max_pkts_per_xfer > 1 {
                         finalize_tx_batch(max_pkt, &mut batch);
                     }
+                    let is_partial = max_pkts_per_xfer > 1
+                        && batch_pkts < max_pkts_per_xfer as u64
+                        && batch_eth_bytes < 4096;
+                    if is_partial {
+                        partial_inflight += 1;
+                    }
                     bulk_out.submit(Buffer::from(batch));
-                    inflight.push_back((batch_eth_bytes, batch_pkts));
+                    inflight.push_back((batch_eth_bytes, batch_pkts, is_partial));
                 } else if free_buffers.len() < TX_INFLIGHT_TRANSFERS
                     && batch.capacity() <= max_retained_cap
                 {
@@ -1143,7 +1155,10 @@ async fn run_device_worker_inner(
             tokio::select! {
                 _ = tx_stop.changed() => break,
                 c = bulk_out.next_complete(), if !inflight.is_empty() => {
-                    let (bytes, pkts) = inflight.pop_front().unwrap_or((0, 0));
+                    let (bytes, pkts, is_partial) = inflight.pop_front().unwrap_or((0, 0, false));
+                    if is_partial {
+                        partial_inflight = partial_inflight.saturating_sub(1);
+                    }
                     if let Err(err) = c.status {
                         debug!(device = %tx_label, %err, "USB bulk OUT error");
                         return Err(Error::Usb(format!("bulk OUT error: {err}")));
@@ -1158,7 +1173,10 @@ async fn run_device_worker_inner(
                         free_buffers.push(recycled);
                     }
                 }
-                ready = async_bpf.readable(), if bpf_offset >= bpf_len && inflight.len() < TX_INFLIGHT_TRANSFERS => {
+                // "Nagle for USB Bulk OUT": always submit immediately when idle (0 us ping impact),
+                // but when a small partial batch (< 4 KiB, e.g. 1-2 TCP ACKs) is already in flight,
+                // let subsequent ACKs/frames coalesce inside XNU's 512 KiB BPF buffer until it completes.
+                ready = async_bpf.readable(), if bpf_offset >= bpf_len && (inflight.is_empty() || (partial_inflight == 0 && inflight.len() < TX_INFLIGHT_TRANSFERS)) => {
                     let mut guard = ready.map_err(|e| Error::Net(format!("BPF readable error: {e}")))?;
                     match guard.try_io(|inner| inner.get_ref().read_batch(&mut bpf_buf)) {
                         Ok(Ok(0)) => {
@@ -1241,9 +1259,75 @@ async fn run_device_worker_inner(
         "RNDIS link active (managed natively by macOS Network Settings)"
     );
 
-    let mut keepalive_tick = tokio::time::interval(KEEPALIVE_INTERVAL);
-    keepalive_tick.tick().await;
+    // Decouple RNDIS EP0 keepalive + interface health checks from the RX data loop so
+    // EP0 control roundtrips never stall Bulk IN draining. Returns `rndis_ctl` so the
+    // parent can deterministically issue RNDIS HALT only after both RX and TX have stopped.
+    let ka_driver_if = feth.driver_if().to_string();
+    let ka_label = label.clone();
+    let mut ka_stop = worker_stop_rx.clone();
+    let mut keepalive_task = tokio::spawn(async move {
+        let mut keepalive_tick = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive_tick.tick().await;
+        let driver_cstr = std::ffi::CString::new(ka_driver_if.as_str()).ok();
+        let mut ka_err: Option<Error> = None;
+
+        loop {
+            tokio::select! {
+                changed = ka_stop.changed() => {
+                    if changed.is_err() || *ka_stop.borrow() {
+                        break;
+                    }
+                }
+                _ = keepalive_tick.tick() => {
+                    let iface_alive = driver_cstr
+                        .as_ref()
+                        .is_some_and(|c| unsafe { libc::if_nametoindex(c.as_ptr()) } != 0);
+                    if !iface_alive {
+                        warn!(
+                            device = %ka_label,
+                            iface = %ka_driver_if,
+                            "feth driver interface disappeared; stopping device worker for recovery"
+                        );
+                        ka_err = Some(Error::Net(format!("interface {ka_driver_if} disappeared")));
+                        break;
+                    }
+                    let ka_res = tokio::select! {
+                        changed = ka_stop.changed() => {
+                            if changed.is_err() || *ka_stop.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        res = rndis_ctl.keepalive() => res,
+                    };
+                    if let Err(err) = ka_res {
+                        warn!(device = %ka_label, %err, "RNDIS keepalive failed; stopping device worker");
+                        ka_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        let result = match ka_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        };
+        (rndis_ctl, result)
+    });
+
+    let rx_batch_write = bpf.batch_write_enabled();
+    // XNU `bpf_movein_batch()` rejects the entire batch with EMSGSIZE if any frame exceeds
+    // `if_mtu + BPF_WRITE_LEEWAY` (18 bytes: 14B Ethernet header + 4B VLAN tag).
+    let max_rx_frame_len = (negotiated.mtu as usize).saturating_add(18);
+    let mut rx_batch_buf: Vec<u8> = if rx_batch_write {
+        Vec::with_capacity(RX_BATCH_MAX_BYTES)
+    } else {
+        Vec::new()
+    };
+
     let mut tx_done = false;
+    let mut keepalive_done = false;
+    let mut keepalive_ctl: Option<RndisControl> = None;
     let mut exit_err: Option<Error> = None;
 
     loop {
@@ -1263,81 +1347,226 @@ async fn run_device_worker_inner(
                 };
                 break;
             }
+            ka_res = &mut keepalive_task => {
+                keepalive_done = true;
+                match ka_res {
+                    Ok((ctl, res)) => {
+                        keepalive_ctl = Some(ctl);
+                        exit_err = match res {
+                            Err(err) => Some(err),
+                            Ok(()) => Some(Error::Usb("keepalive task exited unexpectedly".into())),
+                        };
+                    }
+                    Err(err) => {
+                        exit_err = Some(Error::Usb(format!("keepalive task join error: {err}")));
+                    }
+                }
+                break;
+            }
             completion = bulk_in.next_complete() => {
-                match completion.status {
-                    Ok(()) => {
-                        let data: &[u8] = &completion.buffer;
-                        let mut detached_err: Option<Error> = None;
-                        for eth_frame in RxPacketIter::new(data) {
-                            match bpf.write_frame(eth_frame) {
-                                Ok(n) if n == eth_frame.len() => {
-                                    counters
-                                        .rx_bytes
-                                        .fetch_add(eth_frame.len() as u64, Ordering::Relaxed);
-                                    counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+                if rx_batch_write {
+                    rx_batch_buf.clear();
+                    let mut batch_bytes: u64 = 0;
+                    let mut batch_pkts: u64 = 0;
+                    let mut completions_drained: usize = 0;
+                    let mut first = Some(completion);
+                    let mut rx_usb_err: Option<Error> = None;
+                    {
+                        // Safe because nusb's `poll_next_complete` registers the waker before
+                        // checking its persistent completion queue, and the next outer `select!`
+                        // immediately re-registers Tokio's real waker via `next_complete()`.
+                        let mut noop_cx = Context::from_waker(Waker::noop());
+
+                        loop {
+                            let comp = match first.take() {
+                                Some(c) => c,
+                                None => {
+                                    if completions_drained >= RX_BATCH_MAX_COMPLETIONS
+                                        || batch_pkts >= RX_BATCH_MAX_PACKETS as u64
+                                        || rx_batch_buf.len() >= RX_BATCH_MAX_BYTES
+                                    {
+                                        break;
+                                    }
+                                    match bulk_in.poll_next_complete(&mut noop_cx) {
+                                        Poll::Ready(c) => c,
+                                        Poll::Pending => break,
+                                    }
                                 }
-                                Ok(n) => {
-                                    debug!(
-                                        device = %label,
-                                        written = n,
-                                        expected = eth_frame.len(),
-                                        "short BPF write"
-                                    );
-                                }
-                                Err(Error::Io(ref io_err))
-                                    if io_err.raw_os_error() == Some(libc::ENXIO) =>
-                                {
-                                    warn!(
-                                        device = %label,
-                                        iface = %feth.driver_if(),
-                                        "BPF interface detached (ENXIO); stopping device worker"
-                                    );
-                                    detached_err = Some(Error::Net(format!(
-                                        "BPF interface detached (ENXIO): {io_err}"
-                                    )));
-                                    break;
+                            };
+                            completions_drained += 1;
+
+                            match comp.status {
+                                Ok(()) => {
+                                    for eth_frame in RxPacketIter::new(&comp.buffer) {
+                                        if eth_frame.len() <= max_rx_frame_len {
+                                            append_bpf_write_record(&mut rx_batch_buf, eth_frame);
+                                            batch_bytes += eth_frame.len() as u64;
+                                            batch_pkts += 1;
+                                        } else {
+                                            debug!(
+                                                device = %label,
+                                                frame_len = eth_frame.len(),
+                                                max = max_rx_frame_len,
+                                                "dropping oversized RX frame before BPF batch write"
+                                            );
+                                        }
+                                    }
+                                    // Resubmit USB Bulk IN buffer BEFORE blocking in `bpf.write_batch()`.
+                                    let mut recycled = comp.buffer;
+                                    recycled.clear();
+                                    bulk_in.submit(recycled);
                                 }
                                 Err(err) => {
-                                    debug!(device = %label, %err, "BPF write error");
+                                    warn!(device = %label, %err, "USB bulk IN error; stopping device worker");
+                                    rx_usb_err = Some(Error::Usb(format!("bulk IN error: {err}")));
+                                    break;
                                 }
                             }
                         }
-                        if let Some(err) = detached_err {
-                            exit_err = Some(err);
-                            break;
-                        }
-                        let mut recycled = completion.buffer;
-                        recycled.clear();
-                        bulk_in.submit(recycled);
                     }
-                    Err(err) => {
-                        warn!(device = %label, %err, "USB bulk IN error; stopping device worker");
-                        exit_err = Some(Error::Usb(format!("bulk IN error: {err}")));
+
+                    if !rx_batch_buf.is_empty() {
+                        match bpf.write_batch(&rx_batch_buf) {
+                            Ok(n) if n == rx_batch_buf.len() => {
+                                counters.rx_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+                                counters.rx_packets.fetch_add(batch_pkts, Ordering::Relaxed);
+                            }
+                            Ok(n) => {
+                                debug!(
+                                    device = %label,
+                                    written = n,
+                                    expected = rx_batch_buf.len(),
+                                    "short BPF batch write"
+                                );
+                            }
+                            Err(Error::Io(ref io_err))
+                                if io_err.raw_os_error() == Some(libc::ENXIO) =>
+                            {
+                                warn!(
+                                    device = %label,
+                                    iface = %feth.driver_if(),
+                                    "BPF interface detached (ENXIO); stopping device worker"
+                                );
+                                exit_err = Some(Error::Net(format!(
+                                    "BPF interface detached (ENXIO): {io_err}"
+                                )));
+                                break;
+                            }
+                            Err(Error::Io(ref io_err))
+                                if io_err.raw_os_error() == Some(libc::EMSGSIZE) =>
+                            {
+                                // XNU `bpf_movein_batch()` frees the entire mbuf list on EMSGSIZE
+                                // (e.g. if driver_if MTU was lowered at runtime) without delivering
+                                // any frame. Safely retry each record individually in BPF-batch format.
+                                let mut single_rec = Vec::with_capacity(2048);
+                                let mut ok_bytes: u64 = 0;
+                                let mut ok_pkts: u64 = 0;
+                                let mut detached_err: Option<Error> = None;
+                                for eth_frame in BpfFrameIter::new(&rx_batch_buf) {
+                                    single_rec.clear();
+                                    append_bpf_write_record(&mut single_rec, eth_frame);
+                                    match bpf.write_batch(&single_rec) {
+                                        Ok(n) if n == single_rec.len() => {
+                                            ok_bytes += eth_frame.len() as u64;
+                                            ok_pkts += 1;
+                                        }
+                                        Err(Error::Io(ref e))
+                                            if e.raw_os_error() == Some(libc::ENXIO) =>
+                                        {
+                                            detached_err = Some(Error::Net(format!(
+                                                "BPF interface detached (ENXIO): {e}"
+                                            )));
+                                            break;
+                                        }
+                                        _ => {
+                                            debug!(
+                                                device = %label,
+                                                frame_len = eth_frame.len(),
+                                                "dropping RX frame rejected by BPF (EMSGSIZE fallback)"
+                                            );
+                                        }
+                                    }
+                                }
+                                if ok_pkts > 0 {
+                                    counters.rx_bytes.fetch_add(ok_bytes, Ordering::Relaxed);
+                                    counters.rx_packets.fetch_add(ok_pkts, Ordering::Relaxed);
+                                }
+                                if let Some(err) = detached_err {
+                                    exit_err = Some(err);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                debug!(device = %label, %err, "BPF batch write error");
+                            }
+                        }
+                    }
+
+                    if let Some(err) = rx_usb_err {
+                        exit_err = Some(err);
                         break;
                     }
-                }
-            }
-            _ = keepalive_tick.tick() => {
-                let driver_cstr = std::ffi::CString::new(feth.driver_if()).ok();
-                let iface_alive = driver_cstr
-                    .as_ref()
-                    .is_some_and(|c| unsafe { libc::if_nametoindex(c.as_ptr()) } != 0);
-                if !iface_alive {
-                    warn!(
-                        device = %label,
-                        iface = %feth.driver_if(),
-                        "feth driver interface disappeared; stopping device worker for recovery"
-                    );
-                    exit_err = Some(Error::Net(format!(
-                        "interface {} disappeared",
-                        feth.driver_if()
-                    )));
-                    break;
-                }
-                if let Err(err) = rndis_ctl.keepalive().await {
-                    warn!(device = %label, %err, "RNDIS keepalive failed; stopping device worker");
-                    exit_err = Some(err);
-                    break;
+                    // `nusb::Endpoint::next_complete` does not participate in Tokio's cooperative
+                    // budget; explicitly consume budget so sustained RX cannot starve TX/keepalive/IPC.
+                    tokio::task::consume_budget().await;
+                } else {
+                    match completion.status {
+                        Ok(()) => {
+                            let data: &[u8] = &completion.buffer;
+                            let mut detached_err: Option<Error> = None;
+                            let mut batch_bytes: u64 = 0;
+                            let mut batch_pkts: u64 = 0;
+                            for eth_frame in RxPacketIter::new(data) {
+                                match bpf.write_frame(eth_frame) {
+                                    Ok(n) if n == eth_frame.len() => {
+                                        batch_bytes += eth_frame.len() as u64;
+                                        batch_pkts += 1;
+                                    }
+                                    Ok(n) => {
+                                        debug!(
+                                            device = %label,
+                                            written = n,
+                                            expected = eth_frame.len(),
+                                            "short BPF write"
+                                        );
+                                    }
+                                    Err(Error::Io(ref io_err))
+                                        if io_err.raw_os_error() == Some(libc::ENXIO) =>
+                                    {
+                                        warn!(
+                                            device = %label,
+                                            iface = %feth.driver_if(),
+                                            "BPF interface detached (ENXIO); stopping device worker"
+                                        );
+                                        detached_err = Some(Error::Net(format!(
+                                            "BPF interface detached (ENXIO): {io_err}"
+                                        )));
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        debug!(device = %label, %err, "BPF write error");
+                                    }
+                                }
+                            }
+                            if batch_pkts > 0 {
+                                counters.rx_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+                                counters.rx_packets.fetch_add(batch_pkts, Ordering::Relaxed);
+                            }
+                            if let Some(err) = detached_err {
+                                exit_err = Some(err);
+                                break;
+                            }
+                            let mut recycled = completion.buffer;
+                            recycled.clear();
+                            bulk_in.submit(recycled);
+                            tokio::task::consume_budget().await;
+                        }
+                        Err(err) => {
+                            warn!(device = %label, %err, "USB bulk IN error; stopping device worker");
+                            exit_err = Some(Error::Usb(format!("bulk IN error: {err}")));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1353,8 +1582,15 @@ async fn run_device_worker_inner(
         tx_task.abort();
         let _ = tx_task.await;
     }
+    if !keepalive_done
+        && let Ok((ctl, _)) = keepalive_task.await
+    {
+        keepalive_ctl = Some(ctl);
+    }
+    if let Some(mut rndis_ctl) = keepalive_ctl {
+        rndis_ctl.halt().await;
+    }
 
-    rndis_ctl.halt().await;
     drop(bpf);
     drop(feth);
 

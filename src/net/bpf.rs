@@ -16,6 +16,10 @@ const BIOCSETIF: libc::c_ulong = 0x8020_426C; // _IOW('B', 108, struct ifreq)
 const BIOCIMMEDIATE: libc::c_ulong = 0x8004_4270; // _IOW('B', 112, u_int)
 const BIOCSHDRCMPLT: libc::c_ulong = 0x8004_4275; // _IOW('B', 117, u_int)
 const BIOCSSEESENT: libc::c_ulong = 0x8004_4277; // _IOW('B', 119, u_int)
+// Private Darwin <net/bpf_private.h> ioctls (runtime-probed with graceful fallback on older macOS).
+const BIOCSBATCHWRITE: libc::c_ulong = 0x8004_428F; // _IOW('B', 143, int)
+const BIOCSNOTSTAMP: libc::c_ulong = 0x8004_4291; // _IOW('B', 145, int)
+const BIOCSDVRTIN: libc::c_ulong = 0x8004_4292; // _IOW('B', 146, int)
 
 const DEFAULT_BPF_BUFFER_LEN: libc::c_uint = 512 * 1024;
 const MIN_ETH_FRAME_LEN: usize = 14;
@@ -33,6 +37,7 @@ const fn bpf_wordalign(x: usize) -> usize {
 pub struct BpfLink {
     fd: OwnedFd,
     buf_len: usize,
+    batch_write: bool,
 }
 
 impl BpfLink {
@@ -76,16 +81,37 @@ impl BpfLink {
             )));
         }
 
-        debug!(iface = iface_name, buf_len, "opened BPF link");
+        // Probe private Darwin BPF batch-write and capture fast-path ioctls at runtime.
+        // Unsupported kernels return an error (e.g. EINVAL/ENOTTY) and seamlessly fall back
+        // to per-frame writes. Note: `BIOCSDVRTIN` sets `IFXF_DISABLE_INPUT` on `driver_if`
+        // until this BPF descriptor closes, avoiding dead-end `dlil_input_thread` wakeups.
+        let one_int: libc::c_int = 1;
+        let batch_write = unsafe { libc::ioctl(raw_fd, BIOCSBATCHWRITE, &one_int) } == 0;
+        let no_tstamp = unsafe { libc::ioctl(raw_fd, BIOCSNOTSTAMP, &one_int) } == 0;
+        let divert_in = unsafe { libc::ioctl(raw_fd, BIOCSDVRTIN, &one_int) } == 0;
+
+        debug!(
+            iface = iface_name,
+            buf_len,
+            batch_write,
+            no_tstamp,
+            divert_in,
+            "opened BPF link"
+        );
 
         Ok(Self {
             fd: owned_fd,
             buf_len: buf_len as usize,
+            batch_write,
         })
     }
 
     pub fn buffer_len(&self) -> usize {
         self.buf_len
+    }
+
+    pub fn batch_write_enabled(&self) -> bool {
+        self.batch_write
     }
 
     /// Non-blocking read of one BPF batch into `buf`.
@@ -106,6 +132,7 @@ impl BpfLink {
     }
 
     /// Inject a raw Ethernet frame into `driver_if` (delivered to `system_if`).
+    /// Used when `BIOCSBATCHWRITE` is unavailable.
     pub fn write_frame(&self, frame: &[u8]) -> Result<usize> {
         let n = unsafe {
             libc::write(
@@ -120,6 +147,28 @@ impl BpfLink {
             Ok(n as usize)
         }
     }
+
+    /// Inject a batch of Darwin `bpf_hdr`-framed Ethernet records in a single syscall
+    /// (requires `batch_write_enabled() == true`).
+    pub fn write_batch(&self, batch: &[u8]) -> Result<usize> {
+        self.write_frame(batch)
+    }
+}
+
+/// Append one Ethernet frame in Darwin `BIOCSBATCHWRITE` record format
+/// (18-byte `bpf_hdr` + payload + 4-byte word alignment padding).
+#[inline]
+pub fn append_bpf_write_record(out: &mut Vec<u8>, frame: &[u8]) {
+    let len = frame.len() as u32;
+    let start = out.len();
+    let aligned_total = bpf_wordalign(SIZEOF_BPF_HDR + frame.len());
+    out.reserve(aligned_total);
+    out.extend_from_slice(&[0u8; 8]); // bh_tstamp (ignored by kernel)
+    out.extend_from_slice(&len.to_ne_bytes()); // bh_caplen
+    out.extend_from_slice(&len.to_ne_bytes()); // bh_datalen
+    out.extend_from_slice(&(SIZEOF_BPF_HDR as u16).to_ne_bytes()); // bh_hdrlen
+    out.extend_from_slice(frame);
+    out.resize(start + aligned_total, 0);
 }
 
 impl AsRawFd for BpfLink {
@@ -264,5 +313,20 @@ mod tests {
         let frames: Vec<&[u8]> = BpfFrameIter::new(&buf).collect();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0], &[0xBB; 24]);
+    }
+
+    #[test]
+    fn batch_write_records_roundtrip_through_bpf_frame_iter() {
+        let mut batch = Vec::new();
+        let f1 = vec![0x11; 60];
+        let f2 = vec![0x22; 61];
+        let f3 = vec![0x33; 1514];
+        append_bpf_write_record(&mut batch, &f1);
+        append_bpf_write_record(&mut batch, &f2);
+        append_bpf_write_record(&mut batch, &f3);
+
+        assert_eq!(batch.len() % 4, 0);
+        let decoded: Vec<&[u8]> = BpfFrameIter::new(&batch).collect();
+        assert_eq!(decoded, vec![f1.as_slice(), f2.as_slice(), f3.as_slice()]);
     }
 }

@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/cyyself/easyRNDIS/releases/latest">
+    <img src="https://img.shields.io/github/v/release/cyyself/easyRNDIS?label=Download%20for%20macOS&style=for-the-badge&color=0A84FF" alt="Download for macOS" />
+  </a>
+</p>
+
+<p align="center">
   <img src="assets/screenshot-network.jpg" width="48%" alt="EasyRNDIS in macOS System Settings -> Network" />
   <img src="assets/screenshot-app.png" width="48%" alt="EasyRNDIS macOS App" />
 </p>
@@ -22,6 +28,18 @@
 - **Low Data Mode support** — enabled by default for cellular tethering and persisted natively by macOS
 - **Multi-device hotplug** with persistent per-device interfaces
 - **Universal macOS app** — supports both **Apple Silicon** and **Intel (x86_64)** Macs
+
+---
+
+## Why EasyRNDIS?
+
+| Project | No kext / SIP Enabled | Any USB VID | Light-weight | Native macOS Network Settings | IPv6 | Low Data Mode |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **EasyRNDIS** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [HoRNDIS](https://github.com/jwise/HoRNDIS) | ❌ *(legacy kext, no macOS 27)* | ✅ | ✅ | ✅ | ✅ | ❌ |
+| [ThruRNDIS](https://github.com/Afcoo/ThruRNDIS) | ✅ | ✅ | ❌ *(Linux VM)* | ❌ | ❌ | ❌ |
+| [RNDISaurus](https://github.com/alessionossa/RNDISaurus) | ✅ *(DriverKit)* | ❌ *(Apple approval)* | ✅ | ✅ | ✅ | ❌ |
+| [TetherKit](https://github.com/XiaoMiku01/TetherKit) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
 
 ---
 
@@ -44,18 +62,6 @@ Or build and install the daemon directly with Cargo:
 cargo build --release
 sudo ./target/release/easy-rndis install
 ```
-
----
-
-## Why EasyRNDIS?
-
-| Project | No kext / SIP Enabled | Any USB VID | No VM | Native macOS Network Settings | IPv6 | Low Data Mode |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **EasyRNDIS** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [HoRNDIS](https://github.com/jwise/HoRNDIS) | ❌ *(legacy kext, no macOS 27)* | ✅ | ✅ | ✅ | ✅ | ❌ |
-| [ThruRNDIS](https://github.com/Afcoo/ThruRNDIS) | ✅ | ✅ | ❌ *(Linux VM)* | ❌ | ❌ | ❌ |
-| [RNDISaurus](https://github.com/alessionossa/RNDISaurus) | ✅ *(DriverKit)* | ❌ *(Apple approval)* | ✅ | ✅ | ✅ | ❌ |
-| [TetherKit](https://github.com/XiaoMiku01/TetherKit) | ✅ | ✅ | ✅ | ❌ *(`utun`)* | ❌ | ❌ |
 
 ---
 

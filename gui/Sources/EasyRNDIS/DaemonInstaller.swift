@@ -256,6 +256,27 @@ enum DaemonInstaller {
         try await runPrivileged(script)
     }
 
+    static func readLowDataMode(interface: String) -> Bool {
+        let prefsPath = "/Library/Preferences/SystemConfiguration/preferences.plist"
+        guard let data = FileManager.default.contents(atPath: prefsPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let currentSetPath = plist["CurrentSet"] as? String else {
+            return false
+        }
+        let setId = (currentSetPath as NSString).lastPathComponent
+        guard let sets = plist["Sets"] as? [String: Any],
+              let currentSet = sets[setId] as? [String: Any],
+              let network = currentSet["Network"] as? [String: Any],
+              let interfaces = network["Interface"] as? [String: Any],
+              let ifDict = interfaces[interface] as? [String: Any] else {
+            return false
+        }
+        if let num = ifDict["EnableLowDataMode"] as? NSNumber {
+            return num.boolValue
+        }
+        return false
+    }
+
     private static func writeTempPlist(startAtBoot: Bool) throws -> URL {
         let dict: [String: Any] = [
             "Label": launchdLabel,

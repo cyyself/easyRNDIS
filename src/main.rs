@@ -45,6 +45,7 @@ enum Command {
     Run,
     Install,
     Uninstall,
+    LowDataMode { iface: String, enabled: bool },
 }
 
 enum ParseOutcome {
@@ -88,6 +89,22 @@ where
             "run" if command.is_none() => command = Some(Command::Run),
             "install" if command.is_none() => command = Some(Command::Install),
             "uninstall" if command.is_none() => command = Some(Command::Uninstall),
+            "low-data-mode" if command.is_none() => {
+                let iface = iter
+                    .next()
+                    .ok_or_else(|| "missing interface for low-data-mode".to_string())?
+                    .as_ref()
+                    .to_string();
+                let mode = iter
+                    .next()
+                    .ok_or_else(|| "missing state (on|off) for low-data-mode".to_string())?;
+                let enabled = match mode.as_ref() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    other => return Err(format!("invalid low-data-mode value '{other}' (expected on|off)")),
+                };
+                command = Some(Command::LowDataMode { iface, enabled });
+            }
             other => return Err(format!("unexpected argument: {other}")),
         }
     }
@@ -106,10 +123,11 @@ fn print_help() {
          Userspace multi-device RNDIS daemon for macOS (nusb + feth + BPF, native SCNetworkService)\n\n\
          Usage: easy-rndis [OPTIONS] [COMMAND]\n\n\
          Commands:\n\
-         \x20 list       List all currently connected USB RNDIS devices (no root required)\n\
-         \x20 run        Run the multi-device RNDIS daemon in foreground (default; requires sudo)\n\
-         \x20 install    Install binary + LaunchDaemon and start the background service (requires sudo)\n\
-         \x20 uninstall  Stop and remove the LaunchDaemon and installed binary (requires sudo)\n\n\
+         \x20 list                          List all currently connected USB RNDIS devices (no root required)\n\
+         \x20 run                           Run the multi-device RNDIS daemon in foreground (default; requires sudo)\n\
+         \x20 install                       Install binary + LaunchDaemon and start the background service (requires sudo)\n\
+         \x20 uninstall                     Stop and remove the LaunchDaemon and installed binary (requires sudo)\n\
+         \x20 low-data-mode <iface> on|off  Toggle macOS Low Data Mode persistently on an EasyRNDIS interface (requires sudo)\n\n\
          Options:\n\
          \x20     --socket <SOCKET>  Path to the Unix domain socket for GUI IPC [default: {DEFAULT_SOCKET_PATH}]\n\
          \x20     --keep-feth-mac    Do not assign the RNDIS device's MAC address to the system feth interface\n\
@@ -153,6 +171,16 @@ async fn main() {
         Command::List => cmd_list().await,
         Command::Install => cmd_install(&cli.socket, !cli.no_boot),
         Command::Uninstall => cmd_uninstall(&cli.socket),
+        Command::LowDataMode { iface, enabled } => {
+            require_root("low-data-mode").and_then(|()| {
+                crate::net::sc_service::set_low_data_mode(&iface, enabled)?;
+                println!(
+                    "Low Data Mode {} for {iface}.",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+                Ok(())
+            })
+        }
         Command::Run => {
             let config = ManagerConfig {
                 adopt_device_mac: !cli.keep_feth_mac,
@@ -422,6 +450,20 @@ mod tests {
             ParseOutcome::Parsed(cli) => {
                 assert_eq!(cli.command, Command::Install);
                 assert!(cli.no_boot);
+            }
+            _ => panic!("expected Parsed outcome"),
+        }
+        let ldm_parsed = parse_args(["easy-rndis", "low-data-mode", "feth23820", "on"])
+            .expect("low-data-mode arguments should parse");
+        match ldm_parsed {
+            ParseOutcome::Parsed(cli) => {
+                assert_eq!(
+                    cli.command,
+                    Command::LowDataMode {
+                        iface: "feth23820".into(),
+                        enabled: true,
+                    }
+                );
             }
             _ => panic!("expected Parsed outcome"),
         }

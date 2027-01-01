@@ -20,6 +20,7 @@ pub struct LiveNetworkState {
     pub ipv6_router: Option<String>,
     pub dns_servers: Vec<String>,
     pub search_domains: Vec<String>,
+    pub low_data_mode: bool,
 }
 
 /// Inspect live IPv4/IPv6/router/DNS state for `iface` from macOS (`ifconfig` + `ipconfig getsummary`).
@@ -31,7 +32,9 @@ pub fn query_live_state(iface: &str) -> LiveNetworkState {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
                 let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("inet ") {
+                if line.starts_with(iface) && trimmed.split_whitespace().any(|tok| tok == "constrained") {
+                    state.low_data_mode = true;
+                } else if let Some(rest) = trimmed.strip_prefix("inet ") {
                     let parts: Vec<&str> = rest.split_whitespace().collect();
                     if let Some(ip) = parts.first() {
                         state.ipv4_address = Some((*ip).to_string());

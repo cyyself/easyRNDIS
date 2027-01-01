@@ -130,6 +130,7 @@ struct ContentView: View {
                 .navigationTitle("EasyRNDIS")
         } else if let device = viewModel.selectedDevice {
             DeviceDetailView(device: device, viewModel: viewModel)
+                .id(device.id)
                 .navigationTitle(device.name)
         } else {
             VStack(spacing: 14) {
@@ -166,6 +167,9 @@ struct ContentView: View {
 private struct DeviceDetailView: View {
     let device: DeviceStatus
     @ObservedObject var viewModel: RndisViewModel
+    @State private var lowDataMode: Bool = false
+    @State private var isUpdatingLowDataMode: Bool = false
+    @State private var lowDataModeError: String?
 
     var body: some View {
         ScrollView {
@@ -246,6 +250,66 @@ private struct DeviceDetailView: View {
                     }
                 }
 
+                // Low Data Mode toggle (persisted natively in macOS SystemConfiguration)
+                if device.interface != nil {
+                    SettingsCard {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Low Data Mode")
+                                    .font(.system(size: 13))
+                                Text("Helps reduce data usage by pausing automatic updates and background tasks.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if isUpdatingLowDataMode {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Toggle("", isOn: Binding(
+                                get: { lowDataMode },
+                                set: { newValue in
+                                    guard !isUpdatingLowDataMode else { return }
+                                    let targetId = device.id
+                                    lowDataMode = newValue
+                                    Task {
+                                        isUpdatingLowDataMode = true
+                                        lowDataModeError = nil
+                                        defer { isUpdatingLowDataMode = false }
+                                        do {
+                                            try await viewModel.setLowDataMode(for: device, enabled: newValue)
+                                        } catch {
+                                            if viewModel.selectedDevice?.id == targetId {
+                                                lowDataModeError = error.localizedDescription
+                                            }
+                                        }
+                                        if let latest = viewModel.devices.first(where: { $0.id == targetId }),
+                                           viewModel.selectedDevice?.id == targetId {
+                                            if latest.active, let live = latest.lowDataMode {
+                                                lowDataMode = live
+                                            } else if let iface = latest.interface {
+                                                lowDataMode = DaemonInstaller.readLowDataMode(interface: iface)
+                                            }
+                                        }
+                                    }
+                                }
+                            ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .disabled(isUpdatingLowDataMode)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+
+                    if let err = lowDataModeError {
+                        Text(err)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                    }
+                }
+
                 // Hardware, USB, and live traffic card
                 SettingsCard {
                     VStack(spacing: 0) {
@@ -298,6 +362,28 @@ private struct DeviceDetailView: View {
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 16)
+        }
+        .onAppear {
+            syncLowDataMode()
+        }
+        .onChange(of: device.id) { _, _ in
+            lowDataModeError = nil
+            syncLowDataMode()
+        }
+        .onChange(of: device.lowDataMode) { _, _ in
+            if !isUpdatingLowDataMode {
+                syncLowDataMode()
+            }
+        }
+    }
+
+    private func syncLowDataMode() {
+        if device.active, let live = device.lowDataMode {
+            lowDataMode = live
+        } else if let iface = device.interface {
+            lowDataMode = DaemonInstaller.readLowDataMode(interface: iface)
+        } else {
+            lowDataMode = false
         }
     }
 

@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot-network.jpg" width="680" alt="EasyRNDIS in macOS System Settings -> Network" />
+  <img src="assets/screenshot-network.jpg" width="48%" alt="EasyRNDIS in macOS System Settings -> Network" />
+  <img src="assets/screenshot-app.png" width="48%" alt="EasyRNDIS macOS App" />
 </p>
 
 ---

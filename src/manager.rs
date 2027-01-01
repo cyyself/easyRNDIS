@@ -24,7 +24,7 @@ use crate::ipc::{
 use crate::net::bpf::{BpfFrameIter, BpfLink};
 use crate::net::config::{LiveNetworkState, query_live_state};
 use crate::net::feth::{FethPair, format_mac, reclaim_orphaned_pair};
-use crate::net::sc_service::register_or_reuse_feth_service;
+use crate::net::sc_service::{register_or_reuse_feth_service, set_low_data_mode};
 use crate::rndis::packet::{RxPacketIter, append_tx_packet, encode_tx_packet, finalize_tx_batch};
 use crate::rndis::session::RndisControl;
 use crate::store::ServiceStore;
@@ -544,6 +544,51 @@ pub async fn run_manager(
                         let list = build_device_dtos(&store, &services);
                         let _ = reply.send(list);
                     }
+                    ManagerCommand::SetLowDataMode { id, enabled, reply } => {
+                        let target_iface = services
+                            .get(&id)
+                            .and_then(|m| m.attachment.as_ref())
+                            .and_then(|a| a.live.lock().ok())
+                            .and_then(|l| l.interface.clone())
+                            .or_else(|| {
+                                store
+                                    .services
+                                    .iter()
+                                    .find(|s| s.service_key == id)
+                                    .and_then(|s| s.feth_unit.map(|u| format!("feth{u}")))
+                            });
+                        let live_arc = services
+                            .get(&id)
+                            .and_then(|m| m.attachment.as_ref())
+                            .map(|a| Arc::clone(&a.live));
+
+                        match target_iface {
+                            Some(iface) => {
+                                tokio::spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        set_low_data_mode(&iface, enabled)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        Err(Error::Net(format!("low-data-mode join error: {e}")))
+                                    });
+                                    if res.is_ok() {
+                                        if let Some(live) = live_arc {
+                                            if let Ok(mut g) = live.lock() {
+                                                g.net_state.low_data_mode = enabled;
+                                            }
+                                        }
+                                    }
+                                    let _ = reply.send(res);
+                                });
+                            }
+                            None => {
+                                let _ = reply.send(Err(Error::Net(format!(
+                                    "unknown RNDIS device: {id}"
+                                ))));
+                            }
+                        }
+                    }
                 }
             }
             event = poll_fn(|cx| Pin::new(&mut hotplug).poll_next(cx)) => {
@@ -818,6 +863,7 @@ fn build_device_dtos(
             ipv6_router: if active { net.ipv6_router.clone() } else { None },
             dns_servers: if active { net.dns_servers.clone() } else { Vec::new() },
             search_domains: if active { net.search_domains.clone() } else { Vec::new() },
+            low_data_mode: if active { net.low_data_mode } else { false },
             rx_bytes: rx_b,
             tx_bytes: tx_b,
             rx_packets: rx_p,

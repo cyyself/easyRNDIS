@@ -23,6 +23,7 @@ struct DeviceStatus: Codable, Identifiable, Equatable {
     let ipv6Router: String?
     let dnsServers: [String]
     let searchDomains: [String]
+    let lowDataMode: Bool?
     let rxBytes: UInt64
     let txBytes: UInt64
     let rxPackets: UInt64
@@ -44,6 +45,7 @@ struct DeviceStatus: Codable, Identifiable, Equatable {
         case ipv6Router = "ipv6_router"
         case dnsServers = "dns_servers"
         case searchDomains = "search_domains"
+        case lowDataMode = "low_data_mode"
         case rxBytes = "rx_bytes"
         case txBytes = "tx_bytes"
         case rxPackets = "rx_packets"
@@ -97,6 +99,10 @@ final class IPCClient: Sendable {
     func fetchStatus() async throws -> StatusSnapshot {
         let resp = try await send(["cmd": "status"])
         return StatusSnapshot(devices: resp.devices ?? [], daemonCommit: resp.daemonCommit)
+    }
+
+    func setLowDataMode(deviceId: String, enabled: Bool) async throws {
+        _ = try await send(["cmd": "set_low_data_mode", "id": deviceId, "enabled": enabled])
     }
 
     func fetchLogs() async throws -> [String] {

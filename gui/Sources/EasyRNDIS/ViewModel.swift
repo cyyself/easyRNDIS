@@ -96,6 +96,11 @@ final class RndisViewModel: ObservableObject {
         try? await client.clearLogs()
     }
 
+    func setLowDataMode(for device: DeviceStatus, enabled: Bool) async throws {
+        try await client.setLowDataMode(deviceId: device.id, enabled: enabled)
+        await refresh()
+    }
+
     func refreshInstallState() {
         daemonInstallState = DaemonInstaller.inspect()
     }

@@ -44,6 +44,7 @@ pub struct DeviceStatusDto {
     pub ipv6_router: Option<String>,
     pub dns_servers: Vec<String>,
     pub search_domains: Vec<String>,
+    pub low_data_mode: bool,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_packets: u64,
@@ -54,6 +55,7 @@ pub struct DeviceStatusDto {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
+    SetLowDataMode { id: String, enabled: bool },
     GetLogs,
     ClearLogs,
 }
@@ -116,6 +118,11 @@ impl IpcResponse {
 pub enum ManagerCommand {
     GetStatus {
         reply: oneshot::Sender<Vec<DeviceStatusDto>>,
+    },
+    SetLowDataMode {
+        id: String,
+        enabled: bool,
+        reply: oneshot::Sender<Result<()>>,
     },
 }
 
@@ -300,6 +307,25 @@ async fn dispatch_request(
             }
             match rx.await {
                 Ok(devices) => IpcResponse::ok_devices(devices),
+                Err(_) => IpcResponse::err("daemon did not respond"),
+            }
+        }
+        IpcRequest::SetLowDataMode { id, enabled } => {
+            let (tx, rx) = oneshot::channel();
+            if cmd_tx
+                .send(ManagerCommand::SetLowDataMode {
+                    id,
+                    enabled,
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                return IpcResponse::err("daemon shutting down");
+            }
+            match rx.await {
+                Ok(Ok(())) => IpcResponse::ok_empty(),
+                Ok(Err(err)) => IpcResponse::err(err.to_string()),
                 Err(_) => IpcResponse::err("daemon did not respond"),
             }
         }

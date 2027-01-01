@@ -28,7 +28,17 @@ flowchart TD
 Using SystemConfiguration's `_SCNetworkInterfaceCreateWithBSDName` + `SCNetworkServiceCreate` + `SCNetworkSetAddService`:
 - Each RNDIS device appears as a real Ethernet service in **System Settings → Network** (named cleanly after the USB product, with `" 2"`, `" 3"` suffixes for identical devices).
 - macOS `configd` manages IPv4, IPv6, DNS, Search Domains, Proxies, WINS, Service Order, Make Inactive, **Limit IP Address Tracking**, and **VPN Network Extensions** (WireGuard, Tailscale, etc.) natively.
-- Because the daemon delegates all network configuration to macOS System Settings, the daemon's Unix socket IPC (`/var/run/easy-rndis.sock`) exposes **no privileged network-mutation endpoints** — eliminating local privilege-escalation risks from non-root processes modifying DNS, proxies, or routing.
+- Because the daemon delegates all network configuration to macOS System Settings, the daemon's Unix socket IPC (`/var/run/easy-rndis.sock`) only exposes device status, daemon logs, and per-device **Low Data Mode** toggling (restricted strictly to registered EasyRNDIS `feth` interfaces).
+
+### Low Data Mode
+
+macOS System Settings does not display a Low Data Mode toggle for generic Ethernet/`feth` interfaces, so EasyRNDIS **enables Low Data Mode by default** for newly registered RNDIS devices (matching macOS's behavior for iPhone USB tethering) and lets you toggle it anytime:
+- **In `EasyRNDIS.app`**: Toggle **Low Data Mode** on any device (handled by the daemon — no password prompt required).
+- **From the CLI**:
+  ```bash
+  sudo easy-rndis low-data-mode feth23820 on   # or off
+  ```
+- **Persistence**: The daemon writes `EnableLowDataMode = 1/0` to `/Sets/<CurrentSet>/Network/Interface/<fethN>` in `/Library/Preferences/SystemConfiguration/preferences.plist` via `SCPreferences`. macOS immediately applies the kernel `constrained` flag (pausing background updates, iCloud sync, etc.) and preserves the setting across unplug/replug and reboots.
 
 ## 3. Deterministic Hashed `feth` Units (`1000..=32766`)
 

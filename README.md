@@ -25,15 +25,6 @@
 
 ---
 
-## Why EasyRNDIS?
-
-- **[HoRNDIS](https://github.com/jwise/HoRNDIS)**: Legacy kext with no macOS 27 support
-- **[ThruRNDIS](https://github.com/Afcoo/ThruRNDIS)**: Requires running a Linux virtual machine and manually configuring USB passthrough
-- **[RNDISaurus](https://github.com/alessionossa/RNDISaurus)**: Natively uses DriverKit, but device vendor IDs must be approved by Apple
-- **[TetherKit](https://github.com/XiaoMiku01/TetherKit)**: No native macOS System Settings management, requires manual network configuration
-
----
-
 ## Install
 
 Download the latest Universal `EasyRNDIS-macos-universal.zip` from [GitHub Releases](https://github.com/cyyself/easyRNDIS/releases), unzip, and open **`EasyRNDIS.app`**.
@@ -53,6 +44,18 @@ Or build and install the daemon directly with Cargo:
 cargo build --release
 sudo ./target/release/easy-rndis install
 ```
+
+---
+
+## Why EasyRNDIS?
+
+| Project | No kext / SIP Enabled | Any USB VID | No VM | Native macOS Network Settings | IPv6 | Low Data Mode |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **EasyRNDIS** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [HoRNDIS](https://github.com/jwise/HoRNDIS) | ❌ *(legacy kext, no macOS 27)* | ✅ | ✅ | ✅ | ✅ | ❌ |
+| [ThruRNDIS](https://github.com/Afcoo/ThruRNDIS) | ✅ | ✅ | ❌ *(Linux VM)* | ❌ | ❌ | ❌ |
+| [RNDISaurus](https://github.com/alessionossa/RNDISaurus) | ✅ *(DriverKit)* | ❌ *(Apple approval)* | ✅ | ✅ | ✅ | ❌ |
+| [TetherKit](https://github.com/XiaoMiku01/TetherKit) | ✅ | ✅ | ✅ | ❌ *(`utun`)* | ❌ | ❌ |
 
 ---
 

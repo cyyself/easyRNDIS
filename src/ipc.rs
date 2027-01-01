@@ -64,6 +64,8 @@ pub struct IpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub devices: Option<Vec<DeviceStatusDto>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logs: Option<Vec<String>>,
@@ -74,6 +76,7 @@ impl IpcResponse {
         Self {
             ok: true,
             error: None,
+            daemon_commit: Some(env!("EASY_RNDIS_GIT_COMMIT").to_string()),
             devices: Some(devices),
             logs: None,
         }
@@ -83,6 +86,7 @@ impl IpcResponse {
         Self {
             ok: true,
             error: None,
+            daemon_commit: Some(env!("EASY_RNDIS_GIT_COMMIT").to_string()),
             devices: None,
             logs: Some(logs),
         }
@@ -92,6 +96,7 @@ impl IpcResponse {
         Self {
             ok: true,
             error: None,
+            daemon_commit: Some(env!("EASY_RNDIS_GIT_COMMIT").to_string()),
             devices: None,
             logs: None,
         }
@@ -101,6 +106,7 @@ impl IpcResponse {
         Self {
             ok: false,
             error: Some(msg.into()),
+            daemon_commit: Some(env!("EASY_RNDIS_GIT_COMMIT").to_string()),
             devices: None,
             logs: None,
         }

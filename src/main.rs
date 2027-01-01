@@ -136,7 +136,11 @@ async fn main() {
             return;
         }
         Ok(ParseOutcome::Version) => {
-            println!("easy-rndis {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "easy-rndis {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("EASY_RNDIS_GIT_COMMIT")
+            );
             return;
         }
         Err(msg) => {

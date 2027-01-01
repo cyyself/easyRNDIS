@@ -6,9 +6,28 @@ final class RndisViewModel: ObservableObject {
     @Published var devices: [DeviceStatus] = []
     @Published var selectedDeviceId: String?
     @Published var daemonConnected: Bool = false
+    @Published var runningDaemonCommit: String?
     @Published var daemonInstallState: DaemonInstallState = DaemonInstaller.inspect()
     @Published var daemonActionError: String?
     @Published var isBusy: Bool = false
+
+    var isDaemonOutdated: Bool {
+        if daemonInstallState.needsUpdate {
+            return true
+        }
+        if daemonConnected,
+           let appCommit = daemonInstallState.appCommit,
+           appCommit != "unknown" {
+            guard let running = runningDaemonCommit, running != "unknown" else {
+                // Older daemon without commit reporting -> outdated
+                return true
+            }
+            if running != appCommit {
+                return true
+            }
+        }
+        return false
+    }
 
     let client: IPCClient
     private var pollTask: Task<Void, Never>?
@@ -50,19 +69,21 @@ final class RndisViewModel: ObservableObject {
         refreshGeneration &+= 1
         let gen = refreshGeneration
         do {
-            let list = try await client.fetchStatus()
+            let snapshot = try await client.fetchStatus()
             guard gen == refreshGeneration else { return }
             if !daemonConnected {
                 daemonActionError = nil
             }
             daemonConnected = true
-            devices = list
-            if selectedDeviceId == nil || !list.contains(where: { $0.id == selectedDeviceId }) {
-                selectedDeviceId = list.first?.id
+            runningDaemonCommit = snapshot.daemonCommit
+            devices = snapshot.devices
+            if selectedDeviceId == nil || !snapshot.devices.contains(where: { $0.id == selectedDeviceId }) {
+                selectedDeviceId = snapshot.devices.first?.id
             }
         } catch {
             guard gen == refreshGeneration else { return }
             daemonConnected = false
+            runningDaemonCommit = nil
             devices = []
         }
     }
@@ -140,13 +161,14 @@ final class RndisViewModel: ObservableObject {
     /// transitions smoothly without flashing "Offline".
     private func waitForDaemonReady() async {
         for _ in 0..<15 {
-            if let list = try? await client.fetchStatus() {
+            if let snapshot = try? await client.fetchStatus() {
                 daemonInstallState = DaemonInstaller.inspect()
                 daemonConnected = true
+                runningDaemonCommit = snapshot.daemonCommit
                 daemonActionError = nil
-                devices = list
-                if selectedDeviceId == nil || !list.contains(where: { $0.id == selectedDeviceId }) {
-                    selectedDeviceId = list.first?.id
+                devices = snapshot.devices
+                if selectedDeviceId == nil || !snapshot.devices.contains(where: { $0.id == selectedDeviceId }) {
+                    selectedDeviceId = snapshot.devices.first?.id
                 }
                 return
             }

@@ -58,8 +58,19 @@ struct DeviceStatus: Codable, Identifiable, Equatable {
 struct IPCResponse: Decodable {
     let ok: Bool
     let error: String?
+    let daemonCommit: String?
     let devices: [DeviceStatus]?
     let logs: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error, devices, logs
+        case daemonCommit = "daemon_commit"
+    }
+}
+
+struct StatusSnapshot {
+    let devices: [DeviceStatus]
+    let daemonCommit: String?
 }
 
 enum IPCError: LocalizedError {
@@ -83,9 +94,9 @@ final class IPCClient: Sendable {
         self.socketPath = socketPath
     }
 
-    func fetchStatus() async throws -> [DeviceStatus] {
+    func fetchStatus() async throws -> StatusSnapshot {
         let resp = try await send(["cmd": "status"])
-        return resp.devices ?? []
+        return StatusSnapshot(devices: resp.devices ?? [], daemonCommit: resp.daemonCommit)
     }
 
     func fetchLogs() async throws -> [String] {

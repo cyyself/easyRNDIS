@@ -94,11 +94,19 @@ struct ContentView: View {
                 Button {
                     showingDaemonSettings = true
                 } label: {
-                    Image(systemName: "gearshape")
-                        .font(.caption)
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "gearshape")
+                            .font(.caption)
+                        if viewModel.isDaemonOutdated {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
                 }
                 .buttonStyle(.borderless)
-                .help("Daemon Settings…")
+                .help(viewModel.isDaemonOutdated ? "Daemon Update Available…" : "Daemon Settings…")
 
                 Button {
                     Task { await viewModel.refresh() }
@@ -121,10 +129,16 @@ struct ContentView: View {
             DaemonSetupView(viewModel: viewModel)
                 .navigationTitle("EasyRNDIS")
         } else if let device = viewModel.selectedDevice {
-            DeviceDetailView(device: device)
+            DeviceDetailView(device: device, viewModel: viewModel)
                 .navigationTitle(device.name)
         } else {
-            VStack(spacing: 10) {
+            VStack(spacing: 14) {
+                if viewModel.isDaemonOutdated {
+                    DaemonUpdateBanner(viewModel: viewModel)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
+                }
+                Spacer()
                 Image(systemName: "cable.connector")
                     .font(.system(size: 42))
                     .foregroundStyle(.secondary)
@@ -132,6 +146,7 @@ struct ContentView: View {
                     .font(.title3.weight(.semibold))
                 Text("Plug in an Android phone or RNDIS adapter and enable USB tethering.")
                     .foregroundStyle(.secondary)
+                Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("EasyRNDIS")
@@ -150,10 +165,15 @@ struct ContentView: View {
 
 private struct DeviceDetailView: View {
     let device: DeviceStatus
+    @ObservedObject var viewModel: RndisViewModel
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if viewModel.isDaemonOutdated {
+                    DaemonUpdateBanner(viewModel: viewModel)
+                }
+
                 // Header card
                 SettingsCard {
                     HStack(spacing: 12) {
@@ -299,6 +319,50 @@ private struct DeviceDetailView: View {
 
     private func formatBytes(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .binary)
+    }
+}
+
+private struct DaemonUpdateBanner: View {
+    @ObservedObject var viewModel: RndisViewModel
+
+    private var subtitle: String {
+        let appCommit = viewModel.daemonInstallState.appCommit ?? "unknown"
+        let daemonCommit = viewModel.runningDaemonCommit ?? "older"
+        if appCommit != "unknown" && daemonCommit != appCommit {
+            return "Running daemon (\(daemonCommit)) does not match app build (\(appCommit))."
+        }
+        return "The installed daemon differs from the version bundled in EasyRNDIS.app."
+    }
+
+    var body: some View {
+        SettingsCard {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(Color.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Daemon Update Available")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if viewModel.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button("Update Now") {
+                    Task {
+                        await viewModel.updateDaemonBinary(startAtBoot: viewModel.daemonInstallState.startAtBoot)
+                    }
+                }
+                .buttonStyle(SettingsPrimaryButtonStyle())
+                .disabled(viewModel.isBusy)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
     }
 }
 
@@ -799,6 +863,26 @@ private struct DaemonSettingsSheet: View {
                         title: "Binary",
                         value: installState.binaryInstalled ? DaemonInstaller.binaryInstallPath : "Not installed"
                     )
+
+                    if installState.isInstalled && installState.bundledBinaryPath != nil {
+                        CardDivider()
+
+                        HStack {
+                            Text("Build Commit")
+                                .font(.system(size: 13))
+                            Spacer()
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(viewModel.isDaemonOutdated ? Color.orange : Color.green)
+                                    .frame(width: 8, height: 8)
+                                Text(commitSummary)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                    }
                 }
             }
 
@@ -852,11 +936,19 @@ private struct DaemonSettingsSheet: View {
                     }
 
                     if installState.bundledBinaryPath != nil {
-                        Button("Update Binary") {
-                            Task { await viewModel.updateDaemonBinary(startAtBoot: startAtBoot) }
+                        if viewModel.isDaemonOutdated {
+                            Button("Update Binary") {
+                                Task { await viewModel.updateDaemonBinary(startAtBoot: startAtBoot) }
+                            }
+                            .buttonStyle(SettingsPrimaryButtonStyle())
+                            .disabled(viewModel.isBusy)
+                        } else {
+                            Button("Update Binary") {
+                                Task { await viewModel.updateDaemonBinary(startAtBoot: startAtBoot) }
+                            }
+                            .buttonStyle(SettingsSecondaryButtonStyle())
+                            .disabled(viewModel.isBusy)
                         }
-                        .buttonStyle(SettingsSecondaryButtonStyle())
-                        .disabled(viewModel.isBusy)
                     }
 
                     Button("Uninstall…") {
@@ -904,5 +996,14 @@ private struct DaemonSettingsSheet: View {
         } message: {
             Text("This will stop the daemon and remove /usr/local/bin/easy-rndis and /Library/LaunchDaemons/com.easyrndis.daemon.plist.")
         }
+    }
+
+    private var commitSummary: String {
+        let appCommit = installState.appCommit ?? "unknown"
+        if viewModel.isDaemonOutdated {
+            let daemonCommit = viewModel.runningDaemonCommit ?? "older"
+            return "daemon \(daemonCommit) → app \(appCommit)"
+        }
+        return "\(appCommit) (up to date)"
     }
 }

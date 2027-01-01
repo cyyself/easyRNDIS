@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct DaemonInstallState: Equatable {
@@ -5,6 +6,8 @@ struct DaemonInstallState: Equatable {
     let plistInstalled: Bool
     let startAtBoot: Bool
     let bundledBinaryPath: String?
+    let appCommit: String?
+    let needsUpdate: Bool
 
     var isInstalled: Bool {
         binaryInstalled && plistInstalled
@@ -35,6 +38,16 @@ enum DaemonInstaller {
     static let socketPath = "/var/run/easy-rndis.sock"
     static let logPath = "/var/log/easy-rndis.log"
 
+    private static let cachedBundledHash: String? = {
+        let candidate = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/easy-rndis")
+            .path
+        return sha256File(atPath: candidate)
+    }()
+
+    private static var cachedInstalledMeta: (size: UInt64, mtime: Date, hash: String)?
+    private static let cacheLock = NSLock()
+
     static func inspect() -> DaemonInstallState {
         let fm = FileManager.default
         let binaryInstalled = fm.isExecutableFile(atPath: binaryInstallPath)
@@ -53,12 +66,59 @@ enum DaemonInstaller {
             .path
         let bundled = fm.isExecutableFile(atPath: candidate) ? candidate : nil
 
+        var needsUpdate = false
+        if binaryInstalled, let bundledHash = cachedBundledHash {
+            if let installedHash = installedBinaryHash() {
+                needsUpdate = (installedHash != bundledHash)
+            }
+        }
+
+        let appCommit = (Bundle.main.object(forInfoDictionaryKey: "EasyRNDISGitCommit") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         return DaemonInstallState(
             binaryInstalled: binaryInstalled,
             plistInstalled: plistInstalled,
             startAtBoot: startAtBoot,
-            bundledBinaryPath: bundled
+            bundledBinaryPath: bundled,
+            appCommit: appCommit?.isEmpty == false ? appCommit : nil,
+            needsUpdate: needsUpdate
         )
+    }
+
+    private static func installedBinaryHash() -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: binaryInstallPath),
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              let mtime = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+
+        cacheLock.lock()
+        if let cached = cachedInstalledMeta, cached.size == size, cached.mtime == mtime {
+            let hash = cached.hash
+            cacheLock.unlock()
+            return hash
+        }
+        cacheLock.unlock()
+
+        guard let fresh = sha256File(atPath: binaryInstallPath) else { return nil }
+        cacheLock.lock()
+        cachedInstalledMeta = (size: size, mtime: mtime, hash: fresh)
+        cacheLock.unlock()
+        return fresh
+    }
+
+    private static func sha256File(atPath path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 65_536)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     static func manualInstallInstructions(startAtBoot: Bool) -> String {

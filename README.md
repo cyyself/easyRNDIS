@@ -27,19 +27,20 @@
 - **Native System Settings integration** — IPv4, IPv6, DNS, Proxies, VPNs, and Service Order managed directly by macOS
 - **Low Data Mode support** — enabled by default for cellular tethering and persisted natively by macOS
 - **Multi-device hotplug** with persistent per-device interfaces
+- **Plug & play** — runs as a background daemon and connects automatically when you plug in a device
 - **Universal macOS app** — supports both **Apple Silicon** and **Intel (x86_64)** Macs
 
 ---
 
 ## Why EasyRNDIS?
 
-| Project | No kext / SIP Enabled | Any USB VID | Light-weight | Native macOS Network Settings | IPv6 | Low Data Mode |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **EasyRNDIS** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [HoRNDIS](https://github.com/jwise/HoRNDIS) | ❌ *(legacy kext, no macOS 27)* | ✅ | ✅ | ✅ | ✅ | ❌ |
-| [ThruRNDIS](https://github.com/Afcoo/ThruRNDIS) | ✅ | ✅ | ❌ *(Linux VM)* | ❌ | ❌ | ❌ |
-| [RNDISaurus](https://github.com/alessionossa/RNDISaurus) | ✅ *(DriverKit)* | ❌ *(Apple approval)* | ✅ | ✅ | ✅ | ❌ |
-| [TetherKit](https://github.com/XiaoMiku01/TetherKit) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Project | No kext / SIP Enabled | Any USB VID | Light-weight | Plug & Play | Native macOS Network Settings | IPv6 | Low Data Mode |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **EasyRNDIS** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [HoRNDIS](https://github.com/jwise/HoRNDIS) | ❌ *(legacy kext, no macOS 27)* | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| [ThruRNDIS](https://github.com/Afcoo/ThruRNDIS) | ✅ | ✅ | ❌ *(Linux VM)* | ❌ | ❌ | ❌ | ❌ |
+| [RNDISaurus](https://github.com/alessionossa/RNDISaurus) | ✅ *(DriverKit)* | ❌ *(Apple approval)* | ✅ | ✅ | ✅ | ✅ | ❌ |
+| [TetherKit](https://github.com/XiaoMiku01/TetherKit) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 ---
 

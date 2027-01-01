@@ -11,24 +11,26 @@
 
 ---
 
-## `iperf3` Results
+## `iperf3` & Latency Results
 
-| Direction | Throughput | Retransmits | Daemon CPU | Daemon RSS |
+| Direction / Test | Result | Retransmits | Daemon CPU | Daemon RSS |
 |---|---|---|---|---|
-| **TX (Mac → Android)** | **434 Mbps** sender / **416 Mbps** receiver | — | **30.9%** | ~25 MB |
-| **RX (Android → Mac)** | **754 Mbps** sender / **724 Mbps** receiver | **0** | **57.3%** | ~25 MB |
-| **Idle (3 s after test)** | — | — | **0.0%** | ~25 MB |
+| **TX (Mac → Android, `-P 4 -t 5`)** | **407 Mbps** sender / **397 Mbps** receiver | — | — | **~10 MB** |
+| **RX (Android → Mac, `-P 1 -t 5 -R`)** | **708 Mbps** sender / **699 Mbps** receiver | **0** | — | **~10 MB** |
+| **Gateway Ping (`50 pps`, 50 pkts)** | **0.807 ms** min / **1.581 ms** avg / 2.915 ms max | 0% loss | — | **~10 MB** |
+| **Idle (3 s after test)** | — | — | **0.0%** | **~10 MB** |
 
 ---
 
 ## Data-Path Optimizations
 
-1. **TX RNDIS Packet Coalescing**: Multiple Ethernet frames read in a single `/dev/bpf*` batch are packed into one USB Bulk OUT transfer (up to the device's negotiated `MaxPacketsPerTransfer` and `MaxTransferSize`, respecting `PacketAlignmentFactor` and USB max-packet-size ZLP/short-packet framing).
-2. **Pipelined USB Bulk Transfers**:
-   - **16 in-flight Bulk IN** transfers with buffer recycling (32 KiB host RX buffers).
-   - **8 in-flight Bulk OUT** transfers decoupled from blocking BPF reads via a bounded `mpsc` channel.
-3. **512 KiB BPF Kernel Buffer**: Reduces kernel-to-userspace read syscalls during high-throughput TX bursts.
-4. **Zero-Spin Idle Behavior**: Blocking `libc::poll` on `/dev/bpf*` with a 250 ms timeout keeps idle wakeups at 4/sec (**0.0% idle CPU**) while maintaining responsive shutdown.
+1. **Zero-Hop Async TX (`kqueue` `AsyncFd` on `/dev/bpf*`)**: `/dev/bpf*` is opened `O_NONBLOCK` with `BIOCIMMEDIATE = 1` and registered with Tokio's `kqueue` reactor (`EVFILT_READ`) directly inside the USB Bulk OUT task — eliminating any dedicated reader thread or cross-thread channel hop on TX.
+2. **TX RNDIS Packet Coalescing**: Multiple Ethernet frames read in a single `/dev/bpf*` batch are packed into one USB Bulk OUT transfer (up to the device's negotiated `MaxPacketsPerTransfer` and `MaxTransferSize`, respecting `PacketAlignmentFactor` and USB max-packet-size ZLP/short-packet framing).
+3. **Pipelined USB Bulk Transfers with Buffer Recycling**:
+   - **16 in-flight Bulk IN** transfers recycling pre-allocated 32 KiB RX buffers in-place.
+   - **8 in-flight Bulk OUT** transfers recycling completed TX `Vec<u8>` buffers via `completion.buffer.into_vec()` (zero per-packet heap allocation in steady state, keeping daemon RSS around **~10 MB**).
+4. **512 KiB BPF Kernel Buffer**: Reduces kernel-to-userspace read syscalls during high-throughput TX bursts.
+5. **Interactive LaunchDaemon Scheduling & Zero-Spin Idle**: The LaunchDaemon runs with `ProcessType = Interactive` to avoid background CPU/I/O throttling while parking cleanly in `kqueue` when idle (**0.0% idle CPU**).
 
 ---
 

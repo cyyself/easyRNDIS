@@ -343,6 +343,8 @@ fn cmd_install(socket: &Path, start_at_boot: bool) -> Result<()> {
     {boot_tag}
     <key>KeepAlive</key>
     {boot_tag}
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>{LOG_PATH}</string>
     <key>StandardErrorPath</key>

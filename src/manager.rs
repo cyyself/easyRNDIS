@@ -13,6 +13,7 @@ use futures_core::Stream;
 use nusb::hotplug::HotplugEvent;
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::{DeviceId, DeviceInfo};
+use tokio::io::{Interest, unix::AsyncFd};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
@@ -1021,6 +1022,24 @@ async fn run_device_worker_inner(
         guard.mtu = negotiated.mtu;
     }
 
+    // Register BPF with kqueue BEFORE pre-queuing Bulk IN transfers so any registration failure
+    // cleanly issues RNDIS HALT without leaving pending transfers behind.
+    // SAFETY: `Arc<BpfLink>` owns the `/dev/bpf*` `OwnedFd` with a stable descriptor identity and
+    // keeps it open until after `AsyncFd` drops and deregisters from kqueue.
+    let async_bpf = match unsafe {
+        AsyncFd::register_with_interest(Arc::clone(&bpf), Interest::READABLE)
+    } {
+        Ok(fd) => fd,
+        Err(e) => {
+            rndis_ctl.halt().await;
+            drop(bpf);
+            drop(feth);
+            return Err(Error::Net(format!(
+                "{label}: failed to register BPF with kqueue: {e}"
+            )));
+        }
+    };
+
     // Pre-queue Bulk IN transfers BEFORE registering SCNetworkService.
     let rx_buf_size = negotiated.host_rx_max_transfer_size as usize;
     for _ in 0..RX_INFLIGHT_TRANSFERS {
@@ -1029,142 +1048,132 @@ async fn run_device_worker_inner(
 
     let (worker_stop_tx, worker_stop_rx) = watch::channel(false);
 
-    // Blocking BPF reader -> bounded mpsc -> pipelined async USB Bulk OUT task (with TX coalescing).
-    let (tx_frame_tx, mut tx_frame_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, usize, u64)>(256);
-    let tx_bpf = Arc::clone(&bpf);
-    let bpf_stop = worker_stop_rx.clone();
+    // Single-task async BPF reader (kqueue EVFILT_READ) + pipelined USB Bulk OUT with TX coalescing
+    // and recycled TX Vec buffers (zero channel hop, zero per-packet allocation in steady state).
     let max_pkt = info.bulk_out_max_packet;
     let dev_tx_max = negotiated.device_tx_max_transfer_size as usize;
     let max_pkts_per_xfer = negotiated.max_packets_per_transfer.clamp(1, 16) as usize;
     let tx_alignment = negotiated.packet_alignment;
-    let bpf_label = label.clone();
     let tx_batch_cap = dev_tx_max.min(24 * 1024).max(4096);
-    let mut bpf_reader_task = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut bpf_buf = vec![0u8; tx_bpf.buffer_len()];
-
-        while !*bpf_stop.borrow() {
-            let n = match tx_bpf.poll_read_batch(&mut bpf_buf, 250) {
-                Ok(0) => continue,
-                Ok(n) => n,
-                Err(err) => {
-                    debug!(device = %bpf_label, %err, "BPF read ended");
-                    return Err(err);
-                }
-            };
-
-            let mut batch = Vec::with_capacity(tx_batch_cap);
-            let mut batch_eth_bytes: usize = 0;
-            let mut batch_pkts: u64 = 0;
-
-            for eth_frame in BpfFrameIter::new(&bpf_buf[..n]) {
-                if *bpf_stop.borrow() {
-                    return Ok(());
-                }
-
-                let use_coalescing = max_pkts_per_xfer > 1;
-                if use_coalescing {
-                    if batch_pkts >= max_pkts_per_xfer as u64
-                        || !append_tx_packet(eth_frame, tx_alignment, dev_tx_max, &mut batch)
-                    {
-                        if !batch.is_empty() {
-                            finalize_tx_batch(max_pkt, &mut batch);
-                            let to_send =
-                                std::mem::replace(&mut batch, Vec::with_capacity(tx_batch_cap));
-                            if tx_frame_tx
-                                .blocking_send((to_send, batch_eth_bytes, batch_pkts))
-                                .is_err()
-                            {
-                                return Ok(());
-                            }
-                            batch_eth_bytes = 0;
-                            batch_pkts = 0;
-                        }
-                        if !append_tx_packet(eth_frame, tx_alignment, dev_tx_max, &mut batch) {
-                            debug!(device = %bpf_label, frame_len = eth_frame.len(), "dropping oversized TX frame");
-                            continue;
-                        }
-                    }
-                    batch_eth_bytes += eth_frame.len();
-                    batch_pkts += 1;
-                } else {
-                    if !encode_tx_packet(eth_frame, max_pkt, dev_tx_max, &mut batch) {
-                        debug!(device = %bpf_label, frame_len = eth_frame.len(), "dropping oversized TX frame");
-                        continue;
-                    }
-                    let to_send = std::mem::replace(&mut batch, Vec::with_capacity(2048));
-                    if tx_frame_tx
-                        .blocking_send((to_send, eth_frame.len(), 1))
-                        .is_err()
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-
-            if !batch.is_empty() {
-                finalize_tx_batch(max_pkt, &mut batch);
-                if tx_frame_tx
-                    .blocking_send((batch, batch_eth_bytes, batch_pkts))
-                    .is_err()
-                {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    });
-
+    let max_retained_cap = dev_tx_max.max(tx_batch_cap).saturating_mul(2);
     let tx_label = label.clone();
     let mut tx_stop = worker_stop_rx.clone();
     let tx_counters = Arc::clone(&counters);
     let mut tx_task = tokio::spawn(async move {
+        let mut bpf_buf = vec![0u8; async_bpf.get_ref().buffer_len()];
+        let mut bpf_len: usize = 0;
+        let mut bpf_offset: usize = 0;
         let mut inflight: std::collections::VecDeque<(usize, u64)> =
             std::collections::VecDeque::with_capacity(TX_INFLIGHT_TRANSFERS);
+        let mut free_buffers: Vec<Vec<u8>> = Vec::with_capacity(TX_INFLIGHT_TRANSFERS);
 
         loop {
-            if inflight.len() >= TX_INFLIGHT_TRANSFERS {
-                let completion = tokio::select! {
-                    _ = tx_stop.changed() => break,
-                    c = bulk_out.next_complete() => c,
+            if *tx_stop.borrow() {
+                break;
+            }
+
+            if bpf_offset < bpf_len && inflight.len() < TX_INFLIGHT_TRANSFERS {
+                let mut batch = free_buffers.pop().unwrap_or_else(|| {
+                    Vec::with_capacity(if max_pkts_per_xfer > 1 {
+                        tx_batch_cap
+                    } else {
+                        2048
+                    })
+                });
+                batch.clear();
+                let mut batch_eth_bytes: usize = 0;
+                let mut batch_pkts: u64 = 0;
+
+                let mut iter = BpfFrameIter::new(&bpf_buf[bpf_offset..bpf_len]);
+                let consumed = loop {
+                    let prev = iter.offset();
+                    let Some(eth_frame) = iter.next() else {
+                        break bpf_len - bpf_offset;
+                    };
+
+                    if max_pkts_per_xfer > 1 {
+                        if batch_pkts >= max_pkts_per_xfer as u64
+                            || !append_tx_packet(eth_frame, tx_alignment, dev_tx_max, &mut batch)
+                        {
+                            if !batch.is_empty() {
+                                break prev;
+                            }
+                            debug!(
+                                device = %tx_label,
+                                frame_len = eth_frame.len(),
+                                "dropping oversized TX frame"
+                            );
+                            continue;
+                        }
+                        batch_eth_bytes += eth_frame.len();
+                        batch_pkts += 1;
+                        if batch_pkts >= max_pkts_per_xfer as u64 {
+                            break iter.offset();
+                        }
+                    } else {
+                        if !encode_tx_packet(eth_frame, max_pkt, dev_tx_max, &mut batch) {
+                            debug!(
+                                device = %tx_label,
+                                frame_len = eth_frame.len(),
+                                "dropping oversized TX frame"
+                            );
+                            continue;
+                        }
+                        batch_eth_bytes = eth_frame.len();
+                        batch_pkts = 1;
+                        break iter.offset();
+                    }
                 };
-                let (bytes, pkts) = inflight.pop_front().unwrap_or((0, 0));
-                if let Err(err) = completion.status {
-                    debug!(device = %tx_label, %err, "USB bulk OUT error");
-                    return Err(Error::Usb(format!("bulk OUT error: {err}")));
+                bpf_offset += consumed;
+
+                if !batch.is_empty() {
+                    if max_pkts_per_xfer > 1 {
+                        finalize_tx_batch(max_pkt, &mut batch);
+                    }
+                    bulk_out.submit(Buffer::from(batch));
+                    inflight.push_back((batch_eth_bytes, batch_pkts));
+                } else if free_buffers.len() < TX_INFLIGHT_TRANSFERS
+                    && batch.capacity() <= max_retained_cap
+                {
+                    free_buffers.push(batch);
                 }
-                tx_counters.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-                tx_counters.tx_packets.fetch_add(pkts, Ordering::Relaxed);
                 continue;
             }
 
-            if inflight.is_empty() {
-                let (payload, eth_bytes, pkts) = tokio::select! {
-                    _ = tx_stop.changed() => break,
-                    maybe_pkt = tx_frame_rx.recv() => match maybe_pkt {
-                        Some(pkt) => pkt,
-                        None => break,
+            tokio::select! {
+                _ = tx_stop.changed() => break,
+                c = bulk_out.next_complete(), if !inflight.is_empty() => {
+                    let (bytes, pkts) = inflight.pop_front().unwrap_or((0, 0));
+                    if let Err(err) = c.status {
+                        debug!(device = %tx_label, %err, "USB bulk OUT error");
+                        return Err(Error::Usb(format!("bulk OUT error: {err}")));
                     }
-                };
-                bulk_out.submit(Buffer::from(payload));
-                inflight.push_back((eth_bytes, pkts));
-            } else {
-                tokio::select! {
-                    _ = tx_stop.changed() => break,
-                    c = bulk_out.next_complete() => {
-                        let (bytes, pkts) = inflight.pop_front().unwrap_or((0, 0));
-                        if let Err(err) = c.status {
-                            debug!(device = %tx_label, %err, "USB bulk OUT error");
-                            return Err(Error::Usb(format!("bulk OUT error: {err}")));
-                        }
-                        tx_counters.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-                        tx_counters.tx_packets.fetch_add(pkts, Ordering::Relaxed);
+                    tx_counters.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+                    tx_counters.tx_packets.fetch_add(pkts, Ordering::Relaxed);
+                    let mut recycled = c.buffer.into_vec();
+                    recycled.clear();
+                    if free_buffers.len() < TX_INFLIGHT_TRANSFERS
+                        && recycled.capacity() <= max_retained_cap
+                    {
+                        free_buffers.push(recycled);
                     }
-                    maybe_pkt = tx_frame_rx.recv() => match maybe_pkt {
-                        Some((payload, eth_bytes, pkts)) => {
-                            bulk_out.submit(Buffer::from(payload));
-                            inflight.push_back((eth_bytes, pkts));
+                }
+                ready = async_bpf.readable(), if bpf_offset >= bpf_len && inflight.len() < TX_INFLIGHT_TRANSFERS => {
+                    let mut guard = ready.map_err(|e| Error::Net(format!("BPF readable error: {e}")))?;
+                    match guard.try_io(|inner| inner.get_ref().read_batch(&mut bpf_buf)) {
+                        Ok(Ok(0)) => {
+                            return Err(Error::Net("unexpected zero-byte BPF read".into()));
                         }
-                        None => break,
+                        Ok(Ok(n)) => {
+                            bpf_len = n;
+                            bpf_offset = 0;
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Ok(Err(e)) => {
+                            debug!(device = %tx_label, %e, "BPF read error");
+                            return Err(Error::Net(format!("BPF read error: {e}")));
+                        }
+                        Err(_would_block) => {}
                     }
                 }
             }
@@ -1182,7 +1191,6 @@ async fn run_device_worker_inner(
             let _ = worker_stop_tx.send(true);
             tx_task.abort();
             let _ = tx_task.await;
-            let _ = bpf_reader_task.await;
             rndis_ctl.halt().await;
             drop(bpf);
             drop(feth);
@@ -1196,7 +1204,6 @@ async fn run_device_worker_inner(
         let _ = worker_stop_tx.send(true);
         tx_task.abort();
         let _ = tx_task.await;
-        let _ = bpf_reader_task.await;
         rndis_ctl.halt().await;
         drop(bpf);
         drop(feth);
@@ -1237,7 +1244,6 @@ async fn run_device_worker_inner(
     let mut keepalive_tick = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive_tick.tick().await;
     let mut tx_done = false;
-    let mut bpf_done = false;
     let mut exit_err: Option<Error> = None;
 
     loop {
@@ -1250,31 +1256,55 @@ async fn run_device_worker_inner(
             tx_res = &mut tx_task => {
                 tx_done = true;
                 warn!(device = %label, ?tx_res, "TX task exited; stopping worker");
-                exit_err = Some(Error::Usb("TX task exited unexpectedly".into()));
-                break;
-            }
-            bpf_res = &mut bpf_reader_task => {
-                bpf_done = true;
-                warn!(device = %label, ?bpf_res, "BPF reader exited; stopping worker");
-                exit_err = Some(Error::Net("BPF reader exited unexpectedly".into()));
+                exit_err = match tx_res {
+                    Ok(Err(err)) => Some(err),
+                    Ok(Ok(())) => Some(Error::Usb("TX task exited unexpectedly".into())),
+                    Err(err) => Some(Error::Usb(format!("TX task join error: {err}"))),
+                };
                 break;
             }
             completion = bulk_in.next_complete() => {
                 match completion.status {
                     Ok(()) => {
                         let data: &[u8] = &completion.buffer;
+                        let mut detached_err: Option<Error> = None;
                         for eth_frame in RxPacketIter::new(data) {
                             match bpf.write_frame(eth_frame) {
-                                Ok(_) => {
+                                Ok(n) if n == eth_frame.len() => {
                                     counters
                                         .rx_bytes
                                         .fetch_add(eth_frame.len() as u64, Ordering::Relaxed);
                                     counters.rx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
+                                Ok(n) => {
+                                    debug!(
+                                        device = %label,
+                                        written = n,
+                                        expected = eth_frame.len(),
+                                        "short BPF write"
+                                    );
+                                }
+                                Err(Error::Io(ref io_err))
+                                    if io_err.raw_os_error() == Some(libc::ENXIO) =>
+                                {
+                                    warn!(
+                                        device = %label,
+                                        iface = %feth.driver_if(),
+                                        "BPF interface detached (ENXIO); stopping device worker"
+                                    );
+                                    detached_err = Some(Error::Net(format!(
+                                        "BPF interface detached (ENXIO): {io_err}"
+                                    )));
+                                    break;
+                                }
                                 Err(err) => {
                                     debug!(device = %label, %err, "BPF write error");
                                 }
                             }
+                        }
+                        if let Some(err) = detached_err {
+                            exit_err = Some(err);
+                            break;
                         }
                         let mut recycled = completion.buffer;
                         recycled.clear();
@@ -1288,6 +1318,22 @@ async fn run_device_worker_inner(
                 }
             }
             _ = keepalive_tick.tick() => {
+                let driver_cstr = std::ffi::CString::new(feth.driver_if()).ok();
+                let iface_alive = driver_cstr
+                    .as_ref()
+                    .is_some_and(|c| unsafe { libc::if_nametoindex(c.as_ptr()) } != 0);
+                if !iface_alive {
+                    warn!(
+                        device = %label,
+                        iface = %feth.driver_if(),
+                        "feth driver interface disappeared; stopping device worker for recovery"
+                    );
+                    exit_err = Some(Error::Net(format!(
+                        "interface {} disappeared",
+                        feth.driver_if()
+                    )));
+                    break;
+                }
                 if let Err(err) = rndis_ctl.keepalive().await {
                     warn!(device = %label, %err, "RNDIS keepalive failed; stopping device worker");
                     exit_err = Some(err);
@@ -1306,9 +1352,6 @@ async fn run_device_worker_inner(
     if !tx_done {
         tx_task.abort();
         let _ = tx_task.await;
-    }
-    if !bpf_done {
-        let _ = bpf_reader_task.await;
     }
 
     rndis_ctl.halt().await;

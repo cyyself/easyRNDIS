@@ -2,7 +2,7 @@
 
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use tracing::debug;
 
@@ -88,36 +88,9 @@ impl BpfLink {
         self.buf_len
     }
 
-    /// Poll for readable BPF data with `timeout_ms` and read one batch into `buf`.
-    pub fn poll_read_batch(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize> {
-        let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ready < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(0);
-            }
-            return Err(Error::Io(err));
-        }
-        if ready == 0 {
-            return Ok(0);
-        }
-
-        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            return Err(Error::Net(format!(
-                "BPF poll error/hangup (revents={:#x})",
-                pfd.revents
-            )));
-        }
-        if (pfd.revents & libc::POLLIN) == 0 {
-            return Ok(0);
-        }
-
+    /// Non-blocking read of one BPF batch into `buf`.
+    /// Preserves `WouldBlock` so `tokio::io::unix::AsyncFd` can clear edge-triggered readiness.
+    pub fn read_batch(&self, buf: &mut [u8]) -> io::Result<usize> {
         let n = unsafe {
             libc::read(
                 self.fd.as_raw_fd(),
@@ -126,13 +99,10 @@ impl BpfLink {
             )
         };
         if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(0);
-            }
-            return Err(Error::Io(err));
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
         }
-        Ok(n as usize)
     }
 
     /// Inject a raw Ethernet frame into `driver_if` (delivered to `system_if`).
@@ -152,6 +122,18 @@ impl BpfLink {
     }
 }
 
+impl AsRawFd for BpfLink {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+impl AsFd for BpfLink {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
 /// Iterator over complete, non-truncated Ethernet frames inside a raw BPF read buffer.
 pub struct BpfFrameIter<'a> {
     buf: &'a [u8],
@@ -161,6 +143,10 @@ pub struct BpfFrameIter<'a> {
 impl<'a> BpfFrameIter<'a> {
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, offset: 0 }
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
     }
 }
 
@@ -215,7 +201,12 @@ impl<'a> Iterator for BpfFrameIter<'a> {
 fn open_available_bpf() -> Result<OwnedFd> {
     for idx in 0..256 {
         let path = CString::new(format!("/dev/bpf{idx}")).unwrap();
-        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
         if fd >= 0 {
             return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
         }

@@ -57,5 +57,5 @@ To preserve a device's macOS System Settings configuration across unplug/replug 
 ## 5. Self-Contained `.app` Distribution
 
 `EasyRNDIS.app` bundles `easy-rndis` inside `Contents/MacOS/easy-rndis` and manages `/usr/local/bin/easy-rndis` + `/Library/LaunchDaemons/com.easyrndis.daemon.plist` via macOS administrator authorization (`osascript` with `argv` passing), supporting:
-- One-click **Install & Start**, **Start / Stop**, **Update Binary** (atomic `install` + `launchctl kickstart -k`), and **Uninstall**
+- One-click **Install & Start**, **Start / Stop**, **Update Binary** (atomic `install` + `launchctl kickstart -k`, or full plist migration when `launchd` settings such as `ProcessType = Interactive` change), and **Uninstall**
 - Configurable **Start daemon automatically at boot** (`RunAtLoad` + `KeepAlive`)

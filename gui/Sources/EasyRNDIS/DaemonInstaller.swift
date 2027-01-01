@@ -8,6 +8,7 @@ struct DaemonInstallState: Equatable {
     let bundledBinaryPath: String?
     let appCommit: String?
     let needsUpdate: Bool
+    let plistNeedsMigration: Bool
 
     var isInstalled: Bool {
         binaryInstalled && plistInstalled
@@ -54,11 +55,16 @@ enum DaemonInstaller {
         let plistInstalled = fm.fileExists(atPath: plistInstallPath)
 
         var startAtBoot = true
+        var plistNeedsMigration = false
         if plistInstalled,
            let data = fm.contents(atPath: plistInstallPath),
-           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-           let runAtLoad = plist["RunAtLoad"] as? Bool {
-            startAtBoot = runAtLoad
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+            if let runAtLoad = plist["RunAtLoad"] as? Bool {
+                startAtBoot = runAtLoad
+            }
+            if (plist["ProcessType"] as? String) != "Interactive" {
+                plistNeedsMigration = true
+            }
         }
 
         let candidate = Bundle.main.bundleURL
@@ -66,8 +72,8 @@ enum DaemonInstaller {
             .path
         let bundled = fm.isExecutableFile(atPath: candidate) ? candidate : nil
 
-        var needsUpdate = false
-        if binaryInstalled, let bundledHash = cachedBundledHash {
+        var needsUpdate = plistNeedsMigration
+        if !needsUpdate, binaryInstalled, let bundledHash = cachedBundledHash {
             if let installedHash = installedBinaryHash() {
                 needsUpdate = (installedHash != bundledHash)
             }
@@ -82,7 +88,8 @@ enum DaemonInstaller {
             startAtBoot: startAtBoot,
             bundledBinaryPath: bundled,
             appCommit: appCommit?.isEmpty == false ? appCommit : nil,
-            needsUpdate: needsUpdate
+            needsUpdate: needsUpdate,
+            plistNeedsMigration: plistNeedsMigration
         )
     }
 
@@ -169,7 +176,7 @@ enum DaemonInstaller {
         guard let sourceBinary = state.bundledBinaryPath else {
             throw DaemonInstallerError.bundledBinaryMissing
         }
-        guard state.plistInstalled else {
+        guard state.plistInstalled && !state.plistNeedsMigration else {
             try await installAndStart(startAtBoot: startAtBoot)
             return
         }
@@ -283,6 +290,7 @@ enum DaemonInstaller {
             "ProgramArguments": [binaryInstallPath, "run", "--socket", socketPath],
             "RunAtLoad": startAtBoot,
             "KeepAlive": startAtBoot,
+            "ProcessType": "Interactive",
             "StandardOutPath": logPath,
             "StandardErrorPath": logPath,
         ]

@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="EasyRNDIS Logo">
+  <defs>
+    <!-- macOS App Icon Background Gradient -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#39B8FF"/>
+      <stop offset="52%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#004FC4"/>
+    </linearGradient>
+
+    <!-- Subtle top glass sheen -->
+    <linearGradient id="sheenGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.00"/>
+    </linearGradient>
+
+    <!-- Soft ambient glow behind emblem -->
+    <radialGradient id="centerGlow" cx="50%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#8CE4FF" stop-opacity="0.42"/>
+      <stop offset="65%" stop-color="#38B6FF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#004FC4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- White emblem subtle metallic gradient -->
+    <linearGradient id="emblemGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E6F2FF"/>
+    </linearGradient>
+
+    <!-- Active link dot gradient -->
+    <linearGradient id="linkDotGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5CF29E"/>
+      <stop offset="100%" stop-color="#22C55E"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow for the main icon body and emblem -->
+    <filter id="iconShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#002266" flood-opacity="0.32"/>
+    </filter>
+    <filter id="emblemShadow" x="-16%" y="-16%" width="132%" height="136%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#002870" flood-opacity="0.28"/>
+    </filter>
+
+    <!-- Clip for macOS squircle body -->
+    <clipPath id="squircleClip">
+      <rect x="96" y="96" width="832" height="832" rx="188" ry="188"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main macOS Squircle Base -->
+  <g filter="url(#iconShadow)">
+    <rect x="96" y="96" width="832" height="832" rx="188" ry="188" fill="url(#bgGrad)"/>
+  </g>
+
+  <!-- Internal lighting, grid hint, and top sheen -->
+  <g clip-path="url(#squircleClip)">
+    <rect x="96" y="96" width="832" height="832" fill="url(#centerGlow)"/>
+    <ellipse cx="512" cy="140" rx="460" ry="260" fill="url(#sheenGrad)"/>
+    <!-- Inner subtle highlight border -->
+    <rect x="100" y="100" width="824" height="824" rx="184" ry="184"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+  </g>
+
+  <!-- Emblem: Network Ethernet Link Card + USB-C Bridge -->
+  <g filter="url(#emblemShadow)">
+    <!-- Upper Rounded Network Badge (inspired by macOS Ethernet icon) -->
+    <rect x="242" y="252" width="540" height="276" rx="72" ry="72" fill="url(#emblemGrad)"/>
+
+    <!-- Inner subtle recessed bezel -->
+    <rect x="266" y="276" width="492" height="228" rx="52" ry="52"
+          fill="#0A84FF" fill-opacity="0.08"/>
+
+    <!-- Left Chevron `<` -->
+    <path d="M 388 332 L 326 390 L 388 448"
+          fill="none" stroke="#0066E0" stroke-width="32"
+          stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Right Chevron `>` -->
+    <path d="M 636 332 L 698 390 L 636 448"
+          fill="none" stroke="#0066E0" stroke-width="32"
+          stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Three Center Data Link Dots -->
+    <circle cx="446" cy="390" r="22" fill="#0A84FF"/>
+    <circle cx="512" cy="390" r="25" fill="url(#linkDotGrad)"/>
+    <circle cx="578" cy="390" r="22" fill="#0A84FF"/>
+
+    <!-- Vertical Bridge Stem -->
+    <rect x="488" y="522" width="48" height="72" rx="10" fill="url(#emblemGrad)"/>
+
+    <!-- USB-C Connector Plug Body -->
+    <rect x="404" y="586" width="216" height="148" rx="34" ry="34" fill="url(#emblemGrad)"/>
+
+    <!-- USB-C Strain Relief / Metallic Collar -->
+    <rect x="444" y="734" width="136" height="50" rx="18" ry="18" fill="#D4E9FF"/>
+
+    <!-- USB-C Recessed Oval Slot Detail -->
+    <rect x="454" y="638" width="116" height="44" rx="22" ry="22" fill="#0066E0" fill-opacity="0.88"/>
+    <!-- Subtle inner contact tongue -->
+    <rect x="478" y="655" width="68" height="10" rx="5" fill="#8CE4FF"/>
+
+    <!-- USB Cable Tail curving cleanly downward -->
+    <rect x="492" y="782" width="40" height="74" rx="20" fill="#B8DCFF"/>
+  </g>
+</svg>

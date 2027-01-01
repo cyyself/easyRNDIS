@@ -21,7 +21,8 @@ flowchart TD
   - RNDIS carries raw Layer-2 Ethernet frames.
   - `utun` is Layer-3 (IP-only), forcing userspace daemons to emulate ARP, DHCPv4, NDP, and IPv6 SLAAC (which is why `utun`-based RNDIS drivers typically lack IPv6).
   - macOS `feth` (Fake Ethernet) creates a real Layer-2 Ethernet pair (`system_if` ↔ `driver_if`, like Linux `veth`), allowing macOS's native network stack to handle ARP, DHCPv4, NDP, IPv6 SLAAC, and RDNSS natively.
-  - On TX, `/dev/bpf*` also supports **batched `read()`** (multiple Ethernet frames per syscall), which feeds directly into multi-packet RNDIS coalescing.
+  - On TX, `/dev/bpf*` supports **batched `read()`** (multiple Ethernet frames per syscall), which feeds directly into multi-packet RNDIS coalescing.
+  - On RX, `/dev/bpf*` also supports **batched `write()`** via Darwin's `BIOCSBATCHWRITE` ioctl (probed at runtime, falling back automatically to per-frame `write()` if unsupported), injecting an entire batch of Ethernet frames into `feth` in a single syscall.
 
 ## 2. Native `SCNetworkService` Integration
 
@@ -36,7 +37,12 @@ macOS System Settings does not display a Low Data Mode toggle for generic Ethern
 - **In `EasyRNDIS.app`**: Toggle **Low Data Mode** on any device (handled by the daemon — no password prompt required).
 - **From the CLI**:
   ```bash
-  sudo easy-rndis low-data-mode feth23820 on   # or off
+  sudo easy-rndis low-data-mode feth23820 on   # or off (persisted via SCPreferences)
+  ```
+- **Temporarily via `ifconfig`**: You can also toggle the kernel `constrained` flag directly on the live interface (non-persistent across reconnect/reboot):
+  ```bash
+  sudo ifconfig feth23820 constrained    # enable Low Data Mode
+  sudo ifconfig feth23820 -constrained   # disable Low Data Mode
   ```
 - **Persistence**: The daemon writes `EnableLowDataMode = 1/0` to `/Sets/<CurrentSet>/Network/Interface/<fethN>` in `/Library/Preferences/SystemConfiguration/preferences.plist` via `SCPreferences`. macOS immediately applies the kernel `constrained` flag (pausing background updates, iCloud sync, etc.) and preserves the setting across unplug/replug and reboots.
 

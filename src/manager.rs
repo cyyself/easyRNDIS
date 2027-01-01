@@ -2,7 +2,7 @@
 //! persistent `feth` unit mapping, native macOS `SCNetworkService` registration,
 //! and status/logs Unix socket IPC handler.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,9 @@ use crate::net::sc_service::register_or_reuse_feth_service;
 use crate::rndis::packet::{RxPacketIter, append_tx_packet, encode_tx_packet, finalize_tx_batch};
 use crate::rndis::session::RndisControl;
 use crate::store::ServiceStore;
-use crate::usb::discovery::{RndisDeviceInfo, find_rndis_devices, probe_device_info};
+use crate::usb::discovery::{
+    RndisDeviceInfo, find_new_rndis_devices, find_rndis_devices, probe_device_info,
+};
 
 /// Reply from manager after MAC identity reconciliation:
 /// `(resolved_display_name, preferred_feth_unit, other_devices_reserved_units)`.
@@ -241,6 +243,10 @@ pub async fn run_manager(
     let (mac_tx, mut mac_rx) = mpsc::unbounded_channel::<MacReport>();
     let (worker_exited_tx, mut worker_exited_rx) = mpsc::unbounded_channel::<WorkerExitEvent>();
     let (retry_tx, mut retry_rx) = mpsc::unbounded_channel::<(DeviceId, u64)>();
+    let (rescan_tx, mut rescan_rx) = mpsc::unbounded_channel::<()>();
+    let mut periodic_scan = tokio::time::interval(Duration::from_secs(5));
+    periodic_scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    periodic_scan.tick().await;
 
     let mut hotplug =
         nusb::watch_devices().map_err(|e| Error::Usb(format!("watch_devices failed: {e}")))?;
@@ -572,6 +578,17 @@ pub async fn run_manager(
                                 &worker_exited_tx,
                             );
                             store.save(&config.store_path);
+                        } else {
+                            // On macOS IOKit, kIOFirstMatchNotification often fires before child
+                            // IOUSBHostInterface nodes appear in IORegistry (so interfaces() is
+                            // momentarily empty). Re-scan after short delays to catch it immediately.
+                            let tx = rescan_tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                let _ = tx.send(());
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                let _ = tx.send(());
+                            });
                         }
                     }
                     HotplugEvent::Disconnected(id) => {
@@ -582,6 +599,76 @@ pub async fn run_manager(
                                 managed.attachment = None;
                             }
                         }
+                    }
+                }
+            }
+            Some(()) = rescan_rx.recv() => {
+                // Drain any coalesced rescan triggers before scanning.
+                while rescan_rx.try_recv().is_ok() {}
+                let known: HashSet<DeviceId> = usb_to_service_key.keys().copied().collect();
+                if let Ok(found) = find_new_rndis_devices(&known).await {
+                    let mut attached_any = false;
+                    for (dev_info, rndis_info) in found {
+                        if usb_to_service_key.contains_key(&dev_info.id()) {
+                            continue;
+                        }
+                        info!(
+                            device = %rndis_info.display_name(),
+                            bus = %rndis_info.bus_id,
+                            addr = rndis_info.device_address,
+                            "RNDIS device discovered on hotplug rescan"
+                        );
+                        let generation = next_generation;
+                        next_generation += 1;
+                        attach_usb_device(
+                            dev_info,
+                            rndis_info,
+                            generation,
+                            &mut store,
+                            &mut services,
+                            &mut usb_to_service_key,
+                            &config,
+                            &mac_tx,
+                            &worker_exited_tx,
+                        );
+                        attached_any = true;
+                    }
+                    if attached_any {
+                        store.save(&config.store_path);
+                    }
+                }
+            }
+            _ = periodic_scan.tick() => {
+                let known: HashSet<DeviceId> = usb_to_service_key.keys().copied().collect();
+                if let Ok(found) = find_new_rndis_devices(&known).await {
+                    let mut attached_any = false;
+                    for (dev_info, rndis_info) in found {
+                        if usb_to_service_key.contains_key(&dev_info.id()) {
+                            continue;
+                        }
+                        info!(
+                            device = %rndis_info.display_name(),
+                            bus = %rndis_info.bus_id,
+                            addr = rndis_info.device_address,
+                            "RNDIS device discovered on periodic rescan"
+                        );
+                        let generation = next_generation;
+                        next_generation += 1;
+                        attach_usb_device(
+                            dev_info,
+                            rndis_info,
+                            generation,
+                            &mut store,
+                            &mut services,
+                            &mut usb_to_service_key,
+                            &config,
+                            &mac_tx,
+                            &worker_exited_tx,
+                        );
+                        attached_any = true;
+                    }
+                    if attached_any {
+                        store.save(&config.store_path);
                     }
                 }
             }

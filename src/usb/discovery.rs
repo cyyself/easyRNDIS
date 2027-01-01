@@ -58,12 +58,23 @@ pub fn is_cdc_data_signature(class: u8, subclass: u8, protocol: u8) -> bool {
 }
 
 pub async fn find_rndis_devices() -> Result<Vec<(DeviceInfo, RndisDeviceInfo)>> {
+    find_new_rndis_devices(&std::collections::HashSet::new()).await
+}
+
+/// Enumerate connected RNDIS devices, skipping any `DeviceId` already in `known_ids`
+/// so active devices are never re-opened during hotplug re-probing.
+pub async fn find_new_rndis_devices(
+    known_ids: &std::collections::HashSet<DeviceId>,
+) -> Result<Vec<(DeviceInfo, RndisDeviceInfo)>> {
     let devices = nusb::list_devices()
         .await
         .map_err(|e| Error::Usb(format!("list_devices failed: {e}")))?;
 
     let mut found = Vec::new();
     for dev_info in devices {
+        if known_ids.contains(&dev_info.id()) {
+            continue;
+        }
         if let Some(rndis) = probe_device_info(&dev_info).await {
             found.push((dev_info, rndis));
         }

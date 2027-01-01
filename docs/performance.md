@@ -13,14 +13,15 @@
 
 ## `iperf3` & Latency Results
 
-| Direction / Test | Result | Retransmits | Daemon CPU | Daemon RSS |
+| Direction / Test | Result | Retransmits / Loss | Daemon CPU | Daemon RSS |
 |---|---|---|---|---|
-| **TX (Mac → Android, `-P 1 -t 5`)** | **405 Mbps** sender / **402 Mbps** receiver | — | **26.3%** | **~9.8 MB** |
-| **RX (Android → Mac, `-P 1 -t 5 -R`)** | **823 Mbps** sender / **814 Mbps** receiver | **0** | **37.0%** | **~9.8 MB** |
-| **TX (Mac → Android, `-P 4 -t 5`)** | **394 Mbps** sender / **385 Mbps** receiver | — | **34.5%** | **~9.8 MB** |
-| **RX (Android → Mac, `-P 4 -t 5 -R`)** | **853 Mbps** sender / **821 Mbps** receiver | **0** | **82.6%** | **~9.8 MB** |
-| **Gateway Ping (`50 pps`, 50 pkts)** | **0.807 ms** min / **1.581 ms** avg / 2.915 ms max | 0% loss | — | **~9.8 MB** |
-| **Idle (3 s after test)** | — | — | **0.0%** | **~9.8 MB** |
+| **TX (Mac → Android, `-P 1 -t 5`)** | **290 Mbps** sender / **283 Mbps** receiver | — | **14.9%** | **~10 MB** |
+| **RX (Android → Mac, `-P 1 -t 5 -R`)** | **822 Mbps** sender / **813 Mbps** receiver | **0** | **58.7%** | **~10 MB** |
+| **TX (Mac → Android, `-P 4 -t 5`)** | **411 Mbps** sender / **400 Mbps** receiver | — | **18.5%** | **~10 MB** |
+| **RX (Android → Mac, `-P 4 -t 5 -R`)** | **872 Mbps** sender / **838 Mbps** receiver | **0** | **70.8%** | **~10 MB** |
+| **Idle Ping (`50 pps`, 50 pkts)** | **0.890 ms** min / **1.782 ms** avg / 3.999 ms max | 0% loss | — | **~10 MB** |
+| **Loaded Ping (during 801 Mbps RX)** | **1.291 ms** min / **3.282 ms** avg / 5.434 ms max | 0% loss | — | **~10 MB** |
+| **Idle (3 s after test)** | — | — | **0.0%** | **~10 MB** |
 
 ---
 
@@ -40,5 +41,5 @@
 
 The 10 Gbps USB wire bandwidth is **not** the bottleneck here; the remaining limits are architectural:
 
-- **No TSO / LRO / Checksum Offload on `feth`**: Real NICs and Apple's in-kernel USB NCM driver coalesce TCP segments into 64 KB super-packets. With 1500-byte frames on `feth`, ~853 Mbps RX equals **~71,000 Ethernet frames/sec** traversing `mbuf` allocation and the `feth` pair hop.
-- **Android `f_rndis` / `f_gsi` gadget driver (TX)**: On TX, the macOS daemon uses only **26–35% CPU** at ~400 Mbps; throughput is primarily bounded by Android's USB RNDIS RX path and small negotiated `MaxTransferSize` (`23,700` bytes / 15 packets).
+- **No TSO / LRO / Checksum Offload on `feth`**: Real NICs and Apple's in-kernel USB NCM driver coalesce TCP segments into 64 KB super-packets. With 1500-byte frames on `feth`, ~872 Mbps RX equals **~73,000 Ethernet frames/sec** traversing `mbuf` allocation and the `feth` pair hop.
+- **Android `f_rndis` / `f_gsi` gadget driver (TX)**: On TX, the macOS daemon uses only **18.5% CPU** at 411 Mbps; throughput is primarily bounded by Android's USB RNDIS RX path and small negotiated `MaxTransferSize` (`23,700` bytes / 15 packets).

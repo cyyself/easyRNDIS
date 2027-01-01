@@ -19,6 +19,7 @@
 
 - **No kext, SIP enabled** — pure userspace USB (`nusb` + `feth` + `/dev/bpf*`)
 - **Native System Settings integration** — IPv4, IPv6, DNS, Proxies, VPNs, and Service Order managed directly by macOS
+- **Low Data Mode support** — enabled by default for cellular tethering and persisted natively by macOS
 - **Multi-device hotplug** with persistent per-device interfaces
 - **Universal macOS app** — supports both **Apple Silicon** and **Intel (x86_64)** Macs
 

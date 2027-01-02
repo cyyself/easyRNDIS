@@ -27,7 +27,7 @@
 - **Native System Settings integration** — IPv4, IPv6, DNS, Proxies, VPNs, and Service Order managed directly by macOS
 - **Low Data Mode support** — enabled by default for cellular tethering and persisted natively by macOS
 - **Multi-device hotplug** with persistent per-device interfaces
-- **Plug & play** — runs as a background daemon and connects automatically when you plug in a device
+- **Plug & play** — works seamlessly like a native driver, with no extra configuration needed
 - **Universal macOS app** — supports both **Apple Silicon** and **Intel (x86_64)** Macs
 
 ---
